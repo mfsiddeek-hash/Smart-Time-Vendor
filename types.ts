@@ -45,6 +45,7 @@ export interface Transaction {
   hasAttachment?: boolean;
   attachmentUrl?: string | null;
   attachmentDocType?: 'Cheque' | 'Invoice';
+  createdAt?: string;
 }
 
 export interface SummaryStats {

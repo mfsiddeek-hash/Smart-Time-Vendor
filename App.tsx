@@ -1902,9 +1902,10 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             type: 'CREDIT',
             date: todayIso,
             description: `Sale Cancelled [INV:${refNo}] ${itemsToken} • ${cancelToken}`,
-            balanceAfter: 0
+            balanceAfter: 0,
+            createdAt: nowIso
           };
-          const updatedTxs = [...transactions, newTx];
+          const updatedTxs = [newTx, ...transactions];
           setTransactions(updatedTxs);
           try {
             const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
@@ -2086,6 +2087,46 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
   const chequeDateInputRef = useRef<HTMLInputElement>(null);
   const orderDateInputRef = useRef<HTMLInputElement>(null);
   const advanceDateInputRef = useRef<HTMLInputElement>(null);
+
+  const cashbookCreatedAtMap = useMemo(() => {
+    const map: Record<string, string> = {};
+    cashbookEntries.forEach(e => {
+      if (e.id && e.createdAt) {
+        map[e.id] = e.createdAt;
+      }
+    });
+    return map;
+  }, [cashbookEntries]);
+
+  const sortTransactionsChronologicallyAsc = (list: Transaction[], allTxsSource: Transaction[] = transactions): Transaction[] => {
+    const indexMap = new Map<string, number>();
+    allTxsSource.forEach((tx, idx) => indexMap.set(tx.id, idx));
+
+    const getCreatedMs = (t: Transaction): number | null => {
+      const iso = t.createdAt || cashbookCreatedAtMap[t.id];
+      if (!iso) return null;
+      const ms = new Date(iso).getTime();
+      return isNaN(ms) ? null : ms;
+    };
+
+    return [...list].sort((a, b) => {
+      const dateA = normalizeToLocalMidnight(a.date).getTime();
+      const dateB = normalizeToLocalMidnight(b.date).getTime();
+      if (dateA !== dateB) return dateA - dateB;
+
+      const msA = getCreatedMs(a);
+      const msB = getCreatedMs(b);
+      if (msA !== null && msB !== null && msA !== msB) {
+        return msA - msB;
+      }
+      if (msA !== null && msB === null) return 1;
+      if (msA === null && msB !== null) return -1;
+
+      const idxA = indexMap.get(a.id) ?? 0;
+      const idxB = indexMap.get(b.id) ?? 0;
+      return idxB - idxA;
+    });
+  };
 
   const contactStats = useMemo(() => {
     const stats: Record<string, { 
@@ -2480,19 +2521,14 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         else { openingBalance += (t.type === 'CREDIT' ? t.amount : -t.amount); }
       });
 
-      const contactTransactions = transactions
-        .filter(t => t.contactId === contact.id)
-        .filter(t => {
-          const d = normalizeToLocalMidnight(t.date);
-          return d >= start && d <= end;
-        })
-        .sort((a,b) => {
-          const timeA = new Date(a.date).getTime();
-          const timeB = new Date(b.date).getTime();
-          if (!isNaN(timeA) && !isNaN(timeB) && timeA !== timeB) return timeA - timeB;
-          if (a.type === b.type) return 0;
-          return a.type === 'CREDIT' ? -1 : 1;
-        });
+      const contactTransactions = sortTransactionsChronologicallyAsc(
+        transactions
+          .filter(t => t.contactId === contact.id)
+          .filter(t => {
+            const d = normalizeToLocalMidnight(t.date);
+            return d >= start && d <= end;
+          })
+      );
       
       let runningBal = openingBalance;
       const tableRows = contactTransactions.map(t => {
@@ -2547,9 +2583,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       const stats = contactStats[contact.id];
       const totalCost = stats?.totalCredit || contact.targetAmount || contact.totalCost || 0;
       
-      const contactTransactions = transactions
-        .filter(t => t.contactId === contact.id)
-        .sort((a,b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+      const contactTransactions = sortTransactionsChronologicallyAsc(
+        transactions.filter(t => t.contactId === contact.id)
+      );
 
       // Service charges / costs added to this order
       const chargeTransactions = contactTransactions.filter(t => t.type === 'CREDIT');
@@ -4473,9 +4509,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     const stats = contactStats[previewServiceOrder.id];
     const totalCost = stats?.totalCredit || previewServiceOrder.targetAmount || previewServiceOrder.totalCost || 0;
     
-    const contactTransactions = transactions
-      .filter(t => t.contactId === previewServiceOrder.id)
-      .sort((a,b) => new Date(a.date).getTime() - new Date(b.date).getTime());
+    const contactTransactions = sortTransactionsChronologicallyAsc(
+      transactions.filter(t => t.contactId === previewServiceOrder.id)
+    );
 
     // Service charges / costs added to this order
     const chargeTransactions = contactTransactions.filter(t => t.type === 'CREDIT');
@@ -4915,8 +4951,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     try {
       const [contactsRes, transRes, cashbookRes] = await Promise.all([
         supabase.from('contacts').select('*').eq('user_id', activeUid),
-        supabase.from('transactions').select('*').eq('user_id', activeUid).order('date', { ascending: false }),
-        supabase.from('cashbook_entries').select('*').eq('user_id', activeUid).order('date', { ascending: false }),
+        supabase.from('transactions').select('*').eq('user_id', activeUid).order('date', { ascending: false }).order('created_at', { ascending: false }),
+        supabase.from('cashbook_entries').select('*').eq('user_id', activeUid).order('date', { ascending: false }).order('created_at', { ascending: false }),
         loadDaybookItemsCloud(activeUid).catch(() => {})
       ]);
 
@@ -5034,7 +5070,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             balanceAfter: t.balance_after,
             hasAttachment: Boolean(resolvedUrl),
             attachmentUrl: resolvedUrl,
-            attachmentDocType: resolvedUrl ? resolvedDocType : undefined
+            attachmentDocType: resolvedUrl ? resolvedDocType : undefined,
+            createdAt: t.created_at || undefined
           };
         });
         setTransactions(mappedTx);
@@ -5694,7 +5731,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 description: costRes.data[0].description,
                 amount: costRes.data[0].amount,
                 type: costRes.data[0].type,
-                balanceAfter: costRes.data[0].balance_after
+                balanceAfter: costRes.data[0].balance_after,
+                createdAt: costRes.data[0].created_at || new Date().toISOString()
               });
             }
           }
@@ -5720,7 +5758,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 description: advRes.data[0].description,
                 amount: advRes.data[0].amount,
                 type: advRes.data[0].type,
-                balanceAfter: advRes.data[0].balance_after
+                balanceAfter: advRes.data[0].balance_after,
+                createdAt: advRes.data[0].created_at || new Date().toISOString()
               });
 
               // Automatically record advance payment in Cashbook Sales under Repair Charges
@@ -5767,7 +5806,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 description: cRes.data[0].description,
                 amount: cRes.data[0].amount,
                 type: cRes.data[0].type,
-                balanceAfter: cRes.data[0].balance_after
+                balanceAfter: cRes.data[0].balance_after,
+                createdAt: cRes.data[0].created_at || new Date().toISOString()
               }, ...prev]);
             }
           }
@@ -5811,7 +5851,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 description: aRes.data[0].description,
                 amount: aRes.data[0].amount,
                 type: aRes.data[0].type,
-                balanceAfter: aRes.data[0].balance_after
+                balanceAfter: aRes.data[0].balance_after,
+                createdAt: aRes.data[0].created_at || new Date().toISOString()
               }, ...prev]);
               await recordOrUpdateServicePaymentInCashbook({
                 txId: aRes.data[0].id,
@@ -6151,7 +6192,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             balanceAfter: 0,
             hasAttachment: Boolean(cloudAttachmentUrl),
             attachmentUrl: cloudAttachmentUrl,
-            attachmentDocType: cloudAttachmentUrl ? transAttachmentDocType : undefined
+            attachmentDocType: cloudAttachmentUrl ? transAttachmentDocType : undefined,
+            createdAt: editingTransaction?.createdAt || new Date().toISOString()
           };
           if (editingTransaction) {
             setTransactions(prev => prev.map(t => t.id === editingTransaction.id ? fallbackTx : t));
@@ -6221,7 +6263,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           balanceAfter: 0,
           hasAttachment: Boolean(cloudAttachmentUrl),
           attachmentUrl: cloudAttachmentUrl,
-          attachmentDocType: cloudAttachmentUrl ? transAttachmentDocType : undefined
+          attachmentDocType: cloudAttachmentUrl ? transAttachmentDocType : undefined,
+          createdAt: editingTransaction?.createdAt || res.data[0].created_at || new Date().toISOString()
         };
         const updatedTxList = editingTransaction
           ? transactions.map(t => t.id === editingTransaction.id ? saved : t)
@@ -7683,15 +7726,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     const labelLeft = isRent ? "WITHDRAW" : (isService ? "SERVICE CHARGE" : "GAVE ITEMS");
     const labelRight = isRent ? "DEPOSIT" : (isService ? "PAYMENT RECEIVED" : "GOT MONEY");
     
-    const contactTransactions = transactions
-      .filter(t => t.contactId === selectedContact.id)
-      .sort((a,b) => {
-        const timeA = new Date(a.date).getTime();
-        const timeB = new Date(b.date).getTime();
-        if (!isNaN(timeA) && !isNaN(timeB) && timeA !== timeB) return timeA - timeB;
-        if (a.type === b.type) return 0;
-        return isRent ? (a.type === 'PAYMENT' ? -1 : 1) : (a.type === 'CREDIT' ? -1 : 1);
-      });
+    const contactTransactions = sortTransactionsChronologicallyAsc(
+      transactions.filter(t => t.contactId === selectedContact.id)
+    );
     
     let currentSum = 0;
     const computedWithBalance = contactTransactions.map(t => {
@@ -8652,11 +8689,13 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
           {/* Unpaid Credit Sales / Invoices Picker for Customer GOT MONEY */}
           {selectedContact.type === 'CUSTOMER' && transType === 'PAYMENT' && (() => {
-            const customerCredits = transactions.filter(t => {
-              if (t.contactId !== selectedContact.id || t.type !== 'CREDIT' || isCancelledTransaction(t)) return false;
-              const p = parsePaymentMethod(t.description, t.paymentMethod, t.chequeStatus, t.chequeDate);
-              return !p.method || p.method === 'Credit';
-            });
+            const customerCredits = sortTransactionsChronologicallyAsc(
+              transactions.filter(t => {
+                if (t.contactId !== selectedContact.id || t.type !== 'CREDIT' || isCancelledTransaction(t)) return false;
+                const p = parsePaymentMethod(t.description, t.paymentMethod, t.chequeStatus, t.chequeDate);
+                return !p.method || p.method === 'Credit';
+              })
+            ).reverse();
             if (customerCredits.length === 0) return null;
 
             const creditItemsWithBalance = customerCredits.map(c => {
@@ -10617,7 +10656,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           balanceAfter: Number(t.balanceAfter) || 0,
           hasAttachment: Boolean(t.hasAttachment || t.attachmentUrl),
           attachmentUrl: t.attachmentUrl || null,
-          attachmentDocType: t.attachmentDocType
+          attachmentDocType: t.attachmentDocType,
+          createdAt: t.createdAt || t.created_at || undefined
         }));
 
       const incomingStock: DaybookStockItem[] = rawStock
@@ -12970,7 +13010,8 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           chequeStatus: instInvPaymentMethod === 'Cheque' ? 'PENDING' : undefined,
           chequeNumber: instInvPaymentMethod === 'Cheque' ? instInvChequeNumber : undefined,
           chequeDate: instInvPaymentMethod === 'Cheque' ? instInvChequeDueDate : undefined,
-          balanceAfter: (contactStats[matchedContact.id]?.balance || 0) - amountVal
+          balanceAfter: (contactStats[matchedContact.id]?.balance || 0) - amountVal,
+          createdAt: new Date().toISOString()
         };
 
         const updatedTxList = [newTx, ...transactions];
@@ -16368,7 +16409,8 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         hasAttachment: !!cloudSellAttachmentUrl,
         attachmentUrl: cloudSellAttachmentUrl || undefined,
         attachmentDocType: cloudSellAttachmentUrl ? transAttachmentDocType : undefined,
-        balanceAfter: (contactStats[resolvedContact.id]?.balance || 0) + balanceDelta
+        balanceAfter: (contactStats[resolvedContact.id]?.balance || 0) + balanceDelta,
+        createdAt: new Date().toISOString()
       };
 
       const nextTxList = [savedTx, ...transactions];
