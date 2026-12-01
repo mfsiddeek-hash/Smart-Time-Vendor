@@ -6070,6 +6070,26 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           .filter(it => it.item || it.sku)
       : [];
 
+    if (selectedContact.type === 'CUSTOMER' && transType === 'CREDIT' && validTransItems.length > 0) {
+      const prevItems = editingTransaction ? extractCashbookItems(editingTransaction.description).items : [];
+      const zeroStockItems = validTransItems.filter(soldIt => {
+        const matched = daybookItemsRef.current.find(s => doesEntryItemMatchStock(soldIt, s));
+        if (!matched || (Number(matched.qty) || 0) > 0) return false;
+        if (editingTransaction) {
+          const prevMatch = prevItems.find(p => doesEntryItemMatchStock(p, matched));
+          if (prevMatch && (Number(soldIt.qty) || 0) <= (Number(prevMatch.qty) || 0)) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (zeroStockItems.length > 0) {
+        const names = zeroStockItems.map(z => z.item || z.sku).join(', ');
+        showProfileToast(`Cannot sell out-of-stock item(s): ${names} (Stock is 0). Please restock first.`, 'error');
+        return;
+      }
+    }
+
     const computedItemsAmt = validTransItems.reduce((sum, it) => {
       const unitPrice = getItemUnitSalePrice(it);
       return sum + (it.qty * unitPrice);
@@ -6078,7 +6098,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     const parsedInputAmt = parseFloat(transAmount) || 0;
     const amountVal = parsedInputAmt > 0 ? parsedInputAmt : computedItemsAmt;
     if (!amountVal || amountVal <= 0) {
-      alert('Please enter an amount greater than 0 or select stock items with a price.');
+      showProfileToast('Please enter an amount greater than 0 or select stock items with a price.', 'error');
       return;
     }
 
@@ -8874,6 +8894,10 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             };
 
             const addStockItemToTx = (stockIt: DaybookStockItem) => {
+              if ((Number(stockIt.qty) || 0) <= 0) {
+                showProfileToast(`Cannot sell "${stockIt.item}" — stock is 0. Please restock first.`, 'error');
+                return;
+              }
               const existingIdx = transItems.findIndex(
                 it => (stockIt.sku && it.sku && it.sku.toLowerCase() === stockIt.sku.toLowerCase()) ||
                       it.item.toLowerCase() === stockIt.item.toLowerCase()
@@ -8967,11 +8991,14 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                       className="w-full bg-white border border-indigo-200 rounded-xl px-3 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500"
                     >
                       <option value="">+ Quick select item from Stock ({daybookItems.length} available)...</option>
-                      {daybookItems.map(it => (
-                        <option key={it.id} value={it.id}>
-                          {it.item}{it.category ? ` (${it.category})` : ''}{it.sku ? ` [SKU: ${it.sku}]` : ''} • Stock: {it.qty} • Retail: LKR {(Number(it.retailPrice) || 0).toLocaleString()} • W.Sale: LKR {(Number(it.wholesalePrice) || 0).toLocaleString()}
-                        </option>
-                      ))}
+                      {daybookItems.map(it => {
+                        const isOut = (Number(it.qty) || 0) <= 0;
+                        return (
+                          <option key={it.id} value={it.id} disabled={isOut}>
+                            {it.item}{it.category ? ` (${it.category})` : ''}{it.sku ? ` [SKU: ${it.sku}]` : ''} • Stock: {it.qty}{isOut ? ' (OUT OF STOCK)' : ''} • Retail: LKR {(Number(it.retailPrice) || 0).toLocaleString()} • W.Sale: LKR {(Number(it.wholesalePrice) || 0).toLocaleString()}
+                          </option>
+                        );
+                      })}
                     </select>
 
                     {/* Search & Category Filter for 1-Tap Stock Selection */}
@@ -9028,6 +9055,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                         ) : (
                           filteredStockItems.map(st => {
                             const salePrice = getItemUnitSalePrice(st);
+                            const stQty = Number(st.qty) || 0;
+                            const isOut = stQty <= 0;
                             const inCart = transItems.find(
                               r => (st.sku && r.sku && r.sku.toLowerCase() === st.sku.toLowerCase()) || r.item.toLowerCase() === st.item.toLowerCase()
                             );
@@ -9035,8 +9064,14 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                               <button
                                 key={st.id}
                                 type="button"
+                                disabled={isOut}
                                 onClick={() => addStockItemToTx(st)}
-                                className="w-full text-left py-2 px-2 hover:bg-indigo-50/70 rounded-lg flex items-center justify-between gap-2 transition-colors active:scale-[0.99]"
+                                title={isOut ? 'Stock is 0 — restock first to sell' : undefined}
+                                className={`w-full text-left py-2 px-2 rounded-lg flex items-center justify-between gap-2 transition-colors ${
+                                  isOut
+                                    ? 'opacity-55 cursor-not-allowed bg-slate-50/70'
+                                    : 'hover:bg-indigo-50/70 active:scale-[0.99]'
+                                }`}
                               >
                                 <div className="overflow-hidden">
                                   <div className="flex items-center gap-1.5 flex-wrap">
@@ -9053,18 +9088,20 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                                     )}
                                   </div>
                                   <p className="text-[10px] text-slate-500 mt-0.5">
-                                    Stock: <strong className={Number(st.qty) <= 0 ? 'text-rose-600' : 'text-indigo-700'}>{st.qty}</strong>
+                                    Stock: <strong className={isOut ? 'text-rose-600' : 'text-indigo-700'}>{st.qty}</strong>
                                     {Number(st.retailPrice) > 0 && <> • Retail: <strong className="text-blue-700">LKR {Number(st.retailPrice).toLocaleString()}</strong></>}
                                     {Number(st.wholesalePrice) > 0 && <> • W.Sale: <strong className="text-emerald-700">LKR {Number(st.wholesalePrice).toLocaleString()}</strong></>}
                                     {!(Number(st.retailPrice) > 0) && !(Number(st.wholesalePrice) > 0) && <> • Sale: <strong className="text-emerald-700">LKR {salePrice.toLocaleString()}</strong></>}
                                   </p>
                                 </div>
                                 <span className={`px-2 py-1 rounded-lg text-[10px] font-extrabold shrink-0 ${
-                                  inCart
+                                  isOut
+                                    ? 'bg-rose-100 text-rose-700'
+                                    : inCart
                                     ? 'bg-emerald-600 text-white'
                                     : 'bg-indigo-100 text-indigo-700'
                                 }`}>
-                                  {inCart ? `+1 (${inCart.qty})` : '+ Select'}
+                                  {isOut ? 'Out of Stock' : inCart ? `+1 (${inCart.qty})` : '+ Select'}
                                 </span>
                               </button>
                             );
@@ -9109,8 +9146,12 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                             <div className="flex items-center gap-1.5 flex-wrap">
                               <span className="text-[10px] font-extrabold text-indigo-700 uppercase">Item #{idx + 1}</span>
                               {matchedStock && (
-                                <span className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">
-                                  In Stock: {matchedStock.qty}
+                                <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded ${
+                                  (Number(matchedStock.qty) || 0) <= 0
+                                    ? 'bg-rose-100 text-rose-700 font-extrabold'
+                                    : 'bg-slate-100 text-slate-600'
+                                }`}>
+                                  {(Number(matchedStock.qty) || 0) <= 0 ? 'Out of Stock (0)' : `In Stock: ${matchedStock.qty}`}
                                 </span>
                               )}
                               <div className="inline-flex rounded-lg bg-slate-100 p-0.5 border border-slate-200">
@@ -11861,18 +11902,6 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
   const renderProfile = () => {
     return (
       <div className="min-h-screen bg-slate-50/60 pb-28">
-        {/* Toast Notification Alert */}
-        {profileToast && (
-          <div className="fixed top-4 right-4 z-[150] animate-in fade-in slide-in-from-top-3 duration-200">
-            <div className={`px-4 py-3 rounded-2xl shadow-xl border flex items-center gap-2.5 text-xs font-bold text-white ${
-              profileToast.type === 'error' ? 'bg-rose-600 border-rose-500' : 'bg-slate-900 border-slate-800'
-            }`}>
-              {profileToast.type === 'error' ? <ShieldAlert size={16} /> : <CheckCircle2 size={16} className="text-emerald-400" />}
-              <span>{profileToast.text}</span>
-            </div>
-          </div>
-        )}
-
         {/* Top Executive Workspace Header */}
         <header className="bg-slate-900 text-white border-b border-slate-800">
           <div className="max-w-6xl mx-auto px-4 sm:px-6 py-6">
@@ -12771,6 +12800,28 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         priceType: it.priceType
       }))
       .filter(it => it.item || it.sku);
+
+    if (validItems.length > 0) {
+      const prevCbItems = editingCashbookEntry
+        ? (editingCashbookEntry.items?.length ? editingCashbookEntry.items : extractCashbookItems(editingCashbookEntry.description).items)
+        : [];
+      const zeroStockItems = validItems.filter(soldIt => {
+        const matched = daybookItemsRef.current.find(s => doesEntryItemMatchStock(soldIt, s));
+        if (!matched || (Number(matched.qty) || 0) > 0) return false;
+        if (editingCashbookEntry) {
+          const prevMatch = prevCbItems.find(p => doesEntryItemMatchStock(p, matched));
+          if (prevMatch && (Number(soldIt.qty) || 0) <= (Number(prevMatch.qty) || 0)) {
+            return false;
+          }
+        }
+        return true;
+      });
+      if (zeroStockItems.length > 0) {
+        const names = zeroStockItems.map(z => z.item || z.sku).join(', ');
+        showProfileToast(`Cannot sell out-of-stock item(s): ${names} (Stock is 0). Please restock first.`, 'error');
+        return;
+      }
+    }
 
     const computedItemsAmt = validItems.reduce((sum, it) => {
       const unitPrice = getItemUnitSalePrice(it);
@@ -14341,6 +14392,10 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                       const pickedId = e.target.value;
                       const found = daybookItems.find(it => it.id === pickedId);
                       if (!found) return;
+                      if ((Number(found.qty) || 0) <= 0) {
+                        showProfileToast(`Cannot sell "${found.item}" — stock is 0. Please restock first.`, 'error');
+                        return;
+                      }
                       const resolvedItemCat = inferItemCategory(found);
                       const next = [
                         ...cashbookEntryItems,
@@ -14369,11 +14424,14 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                     className="w-full bg-white dark:bg-[#131b2a] border border-slate-200 dark:border-[#26354d] rounded-xl px-2.5 py-1.5 text-xs font-bold text-slate-700 dark:text-slate-200 outline-none focus:border-indigo-500"
                   >
                     <option value="">+ Quick pick saved item (auto-fills SKU, Cost, W.Sale &amp; Retail)...</option>
-                    {daybookItems.map(it => (
-                      <option key={it.id} value={it.id}>
-                        {it.item}{it.category ? ` (${it.category})` : ''}{it.sku ? ` [SKU: ${it.sku}]` : ''} • Qty: {it.qty} • Cost: {it.cost} • W.Sale: {it.wholesalePrice} • Retail: {it.retailPrice || 0}
-                      </option>
-                    ))}
+                    {daybookItems.map(it => {
+                      const isOut = (Number(it.qty) || 0) <= 0;
+                      return (
+                        <option key={it.id} value={it.id} disabled={isOut}>
+                          {it.item}{it.category ? ` (${it.category})` : ''}{it.sku ? ` [SKU: ${it.sku}]` : ''} • Qty: {it.qty}{isOut ? ' (OUT OF STOCK)' : ''} • Cost: {it.cost} • W.Sale: {it.wholesalePrice} • Retail: {it.retailPrice || 0}
+                        </option>
+                      );
+                    })}
                   </select>
                 </div>
               )}
@@ -15006,11 +15064,17 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                     <div className="flex items-center gap-1.5 shrink-0 flex-wrap" onClick={e => e.stopPropagation()}>
                       <button
                         type="button"
+                        disabled={itemQty <= 0}
                         onClick={() => handleOpenSellStockModal(it)}
-                        className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1 shadow-2xs active:scale-95 transition-all"
+                        title={itemQty <= 0 ? 'Stock is 0 — restock first to sell' : 'Sell this item'}
+                        className={`px-2.5 py-1.5 rounded-xl text-xs font-bold flex items-center gap-1 transition-all ${
+                          itemQty <= 0
+                            ? 'bg-slate-200 dark:bg-[#1a2538] text-slate-400 dark:text-slate-500 border border-slate-300/80 dark:border-[#26354d] cursor-not-allowed'
+                            : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-2xs active:scale-95'
+                        }`}
                       >
                         <ArrowUpRight size={13} />
-                        <span>Sell</span>
+                        <span>{itemQty <= 0 ? 'Out of Stock' : 'Sell'}</span>
                       </button>
                       <button
                         type="button"
@@ -16196,6 +16260,10 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
   };
 
   const handleOpenSellStockModal = (prefillItem?: DaybookStockItem) => {
+    if (prefillItem && (Number(prefillItem.qty) || 0) <= 0) {
+      showProfileToast(`Cannot sell "${prefillItem.item}" — stock is 0. Please restock first.`, 'error');
+      return;
+    }
     setSellError('');
     setSellCustomerMode('EXISTING');
     setSellSelectedContactId('');
@@ -16257,6 +16325,16 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
 
     if (validItems.length === 0) {
       setSellError('Please add at least one stock item with quantity greater than 0.');
+      return;
+    }
+
+    const zeroStockItems = validItems.filter(soldIt => {
+      const matched = daybookItemsRef.current.find(s => doesEntryItemMatchStock(soldIt, s));
+      return matched && (Number(matched.qty) || 0) <= 0;
+    });
+    if (zeroStockItems.length > 0) {
+      const names = zeroStockItems.map(z => z.item || z.sku).join(', ');
+      setSellError(`Cannot sell out-of-stock item(s): ${names} (Stock is 0). Please remove or restock first.`);
       return;
     }
 
@@ -16547,6 +16625,10 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
     });
 
     const addItemToSellCart = (stockItem: DaybookStockItem) => {
+      if ((Number(stockItem.qty) || 0) <= 0) {
+        setSellError(`Cannot sell "${stockItem.item}" — stock is 0. Please restock first.`);
+        return;
+      }
       setSellError('');
       const resolvedItemCat = inferItemCategory(stockItem);
       setSellCartItems(prev => {
@@ -16573,6 +16655,11 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         setSellCategory(resolvedItemCat);
       }
     };
+
+    const hasZeroStockInCart = sellCartItems.some(cartItem => {
+      const matched = daybookItems.find(d => doesEntryItemMatchStock(cartItem, d));
+      return matched ? (Number(matched.qty) || 0) <= 0 : false;
+    });
 
     const cartTotalCost = sellCartItems.reduce((sum, it) => sum + (Number(it.qty) || 0) * (Number(it.cost) || 0), 0);
     const cartTotalSale = sellCartItems.reduce((sum, it) => sum + (Number(it.qty) || 0) * getItemUnitSalePrice(it), 0);
@@ -16741,9 +16828,10 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
               {sellCartItems.length > 0 && (
                 <div className="space-y-2">
                   {sellCartItems.map((cartItem, idx) => {
-                    const matchedStock = daybookItems.find(d => d.id === cartItem.id);
+                    const matchedStock = daybookItems.find(d => doesEntryItemMatchStock(cartItem, d));
                     const availQty = matchedStock ? Number(matchedStock.qty) || 0 : null;
-                    const overStock = availQty !== null && (Number(cartItem.qty) || 0) > availQty;
+                    const isOutOfStock = availQty !== null && availQty <= 0;
+                    const overStock = availQty !== null && availQty > 0 && (Number(cartItem.qty) || 0) > availQty;
                     const unitRate = getItemUnitSalePrice(cartItem);
                     const lineTotal = (Number(cartItem.qty) || 0) * unitRate;
                     const activeRateTier = cartItem.priceType === 'WHOLESALE' ? 'WHOLESALE' : 'RETAIL';
@@ -16751,7 +16839,11 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                     return (
                       <div
                         key={cartItem.id || idx}
-                        className="bg-white dark:bg-[#1a2538] p-2.5 rounded-xl border border-slate-200 dark:border-[#26354d] space-y-2"
+                        className={`bg-white dark:bg-[#1a2538] p-2.5 rounded-xl border space-y-2 ${
+                          isOutOfStock
+                            ? 'border-rose-400 dark:border-rose-700'
+                            : 'border-slate-200 dark:border-[#26354d]'
+                        }`}
                       >
                         <div className="flex items-start justify-between gap-2">
                           <div className="overflow-hidden">
@@ -16764,11 +16856,13 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                               )}
                               {availQty !== null && (
                                 <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-                                  overStock
+                                  isOutOfStock
+                                    ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-black'
+                                    : overStock
                                     ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300'
                                     : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300'
                                 }`}>
-                                  Stock: {availQty}{overStock ? ' (Low!)' : ''}
+                                  {isOutOfStock ? 'Out of Stock (0)' : `Stock: ${availQty}${overStock ? ' (Low!)' : ''}`}
                                 </span>
                               )}
                             </div>
@@ -16988,16 +17082,18 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                         <button
                           key={st.id}
                           type="button"
+                          disabled={isOut}
                           onClick={() => addItemToSellCart(st)}
-                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 transition-all active:scale-95 ${
+                          title={isOut ? 'Stock is 0 — restock first to sell' : undefined}
+                          className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold flex items-center gap-1.5 transition-all ${
                             isOut
-                              ? 'bg-rose-50/70 dark:bg-rose-950/20 border-rose-200 dark:border-rose-800/50 hover:border-rose-400'
+                              ? 'bg-rose-50/50 dark:bg-rose-950/15 border-rose-200/80 dark:border-rose-800/40 opacity-55 cursor-not-allowed'
                               : isLow
-                              ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/50 hover:border-amber-400'
-                              : 'bg-slate-50 dark:bg-[#131b2a] hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-slate-200 dark:border-[#26354d] hover:border-emerald-400'
+                              ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-200 dark:border-amber-800/50 hover:border-amber-400 active:scale-95'
+                              : 'bg-slate-50 dark:bg-[#131b2a] hover:bg-emerald-50 dark:hover:bg-emerald-950/40 border-slate-200 dark:border-[#26354d] hover:border-emerald-400 active:scale-95'
                           }`}
                         >
-                          <Plus size={11} className={isOut ? 'text-rose-600' : isLow ? 'text-amber-600' : 'text-emerald-600'} />
+                          <Plus size={11} className={isOut ? 'text-rose-500' : isLow ? 'text-amber-600' : 'text-emerald-600'} />
                           <span className="truncate max-w-[140px]">{st.item}</span>
                           <span className={`text-[10px] tabular-nums ${
                             isOut ? 'text-rose-600 font-black' : isLow ? 'text-amber-700 dark:text-amber-300 font-extrabold' : 'text-slate-500 dark:text-slate-400'
@@ -17330,10 +17426,10 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
               </div>
             </div>
 
-            {sellError && (
+            {(sellError || hasZeroStockInCart) && (
               <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
                 <AlertCircle size={15} className="shrink-0" />
-                <span>{sellError}</span>
+                <span>{sellError || 'One or more items in your cart have 0 stock. Remove or restock them before selling.'}</span>
               </div>
             )}
           </div>
@@ -17342,27 +17438,27 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           <div className="p-3.5 sm:p-4 bg-slate-50 dark:bg-[#0b111e] border-t border-slate-200 dark:border-[#1e2a3c] grid grid-cols-1 sm:grid-cols-3 gap-2 shrink-0">
             <button
               type="button"
-              disabled={isSubmitting}
+              disabled={isSubmitting || hasZeroStockInCart}
               onClick={() => handleCompleteStockSale('NONE')}
-              className="py-2.5 px-3 bg-slate-800 hover:bg-slate-900 disabled:opacity-50 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 active:scale-95 transition-all"
+              className="py-2.5 px-3 bg-slate-800 hover:bg-slate-900 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 active:scale-95 transition-all"
             >
               {isSubmitting ? <Loader2 size={14} className="animate-spin" /> : <Check size={14} />}
               <span>Save Sale</span>
             </button>
             <button
               type="button"
-              disabled={isSubmitting}
+              disabled={isSubmitting || hasZeroStockInCart}
               onClick={() => handleCompleteStockSale('INVOICE')}
-              className="py-2.5 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 active:scale-95 transition-all"
+              className="py-2.5 px-3 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs rounded-xl flex items-center justify-center gap-1.5 active:scale-95 transition-all"
             >
               <Receipt size={14} />
               <span>Save &amp; Invoice</span>
             </button>
             <button
               type="button"
-              disabled={isSubmitting}
+              disabled={isSubmitting || hasZeroStockInCart}
               onClick={() => handleCompleteStockSale('WHATSAPP')}
-              className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-md flex items-center justify-center gap-1.5 active:scale-95 transition-all"
+              className="py-2.5 px-3 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs rounded-xl shadow-md flex items-center justify-center gap-1.5 active:scale-95 transition-all"
             >
               <Share2 size={14} />
               <span>Save &amp; WhatsApp PDF</span>
@@ -19606,6 +19702,18 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
       {renderSellStockModal()}
       {renderRestockModal()}
       {renderCancelStockSaleModal()}
+
+      {/* Global Toast Notification Alert */}
+      {profileToast && (
+        <div className="fixed top-4 right-4 z-[160] animate-in fade-in slide-in-from-top-3 duration-200">
+          <div className={`px-4 py-3 rounded-2xl shadow-xl border flex items-center gap-2.5 text-xs font-bold text-white ${
+            profileToast.type === 'error' ? 'bg-rose-600 border-rose-500' : 'bg-slate-900 border-slate-800'
+          }`}>
+            {profileToast.type === 'error' ? <ShieldAlert size={16} /> : <CheckCircle2 size={16} className="text-emerald-400" />}
+            <span>{profileToast.text}</span>
+          </div>
+        </div>
+      )}
 
       {/* Live Camera Capture Modal for Cheque / Invoice */}
       {isCameraModalOpen && (
