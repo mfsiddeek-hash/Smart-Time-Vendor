@@ -449,7 +449,10 @@ export default function App() {
   const [instInvInvoiceNo, setInstInvInvoiceNo] = useState(() => `INV-${Math.floor(1000 + Math.random() * 9000)}`);
   const [instInvLinkToLedger, setInstInvLinkToLedger] = useState(true);
   const [invSearchQuery, setInvSearchQuery] = useState('');
-  const [invDateFilter, setInvDateFilter] = useState<'TODAY' | 'YESTERDAY' | 'THIS_WEEK' | 'THIS_MONTH' | 'ALL'>('THIS_MONTH');
+  const [invDateFilter, setInvDateFilter] = useState<'TODAY' | 'YESTERDAY' | 'THIS_WEEK' | 'THIS_MONTH' | 'ALL'>('ALL');
+  const [invSectionTab, setInvSectionTab] = useState<'ALL' | 'CHEQUES' | 'CREDIT_PAYMENTS'>('ALL');
+  const [invChequeStatusFilter, setInvChequeStatusFilter] = useState<'DUE_UPCOMING' | 'PASSED' | 'BOUNCED' | 'ALL'>('DUE_UPCOMING');
+  const [invCreditFilter, setInvCreditFilter] = useState<'ALL' | 'UNPAID_DUE' | 'PAYMENTS'>('ALL');
   const instInvDateInputRef = useRef<HTMLInputElement>(null);
   const instInvInlineDateRef = useRef<HTMLInputElement>(null);
 
@@ -18299,108 +18302,374 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
     const yesterdayStr = yesterdayDate.toISOString().slice(0, 10);
 
     const now = new Date();
+    const dayOfWeek = now.getDay();
+    const diffToMonday = (dayOfWeek + 6) % 7;
     const startOfWeek = new Date(now);
-    startOfWeek.setDate(now.getDate() - now.getDay());
+    startOfWeek.setDate(now.getDate() - diffToMonday);
     const startOfWeekStr = startOfWeek.toISOString().slice(0, 10);
-
     const startOfMonth = new Date(now.getFullYear(), now.getMonth(), 1);
     const startOfMonthStr = startOfMonth.toISOString().slice(0, 10);
 
-    // Filter all non-bounced Daybook Sales entries (including Cheque & Cash + Cheque)
-    const salesInvoices = cashbookEntries.filter(e => e.type === 'SALE' && !isBouncedCashbookEntry(e));
+    const searchLower = invSearchQuery.trim().toLowerCase();
 
-    const filteredInvoices = salesInvoices.filter(inv => {
-      // Date filter
-      if (invDateFilter === 'TODAY' && inv.date !== todayStr) return false;
-      if (invDateFilter === 'YESTERDAY' && inv.date !== yesterdayStr) return false;
-      if (invDateFilter === 'THIS_WEEK' && inv.date < startOfWeekStr) return false;
-      if (invDateFilter === 'THIS_MONTH' && inv.date < startOfMonthStr) return false;
+    const matchesDateFilter = (dateStr?: string) => {
+      if (!dateStr) return invDateFilter === 'ALL';
+      if (invDateFilter === 'TODAY') return dateStr === todayStr;
+      if (invDateFilter === 'YESTERDAY') return dateStr === yesterdayStr;
+      if (invDateFilter === 'THIS_WEEK') return dateStr >= startOfWeekStr;
+      if (invDateFilter === 'THIS_MONTH') return dateStr >= startOfMonthStr;
+      return true;
+    };
 
-      // Search query
-      if (invSearchQuery.trim()) {
-        const q = invSearchQuery.toLowerCase();
-        const cancelMeta = getCashbookCancelMeta(inv);
-        const refMatch = (inv.referenceNo || '').toLowerCase().includes(q);
-        const nameMatch = (inv.contactName || '').toLowerCase().includes(q);
-        const descMatch = stripCashbookItems(inv.description || '').toLowerCase().includes(q);
-        const catMatch = (inv.category || '').toLowerCase().includes(q);
-        const cancelMatch = (cancelMeta.reason || '').toLowerCase().includes(q) || (cancelMeta.revertedSummary || '').toLowerCase().includes(q);
-        const invItems = inv.items || extractCashbookItems(inv.description).items;
-        const itemMatch = invItems.some(it => it.item?.toLowerCase().includes(q) || it.sku?.toLowerCase().includes(q));
-        if (!refMatch && !nameMatch && !descMatch && !catMatch && !itemMatch && !cancelMatch) return false;
+    // 1. Collect all Cheques (from transactions + standalone cashbook entries, deduplicated)
+    interface ChequeItemView {
+      id: string;
+      tx?: Transaction;
+      entry?: CashbookEntry;
+      contact?: Contact;
+      contactName: string;
+      contactPhone: string;
+      invoiceNo: string;
+      saleDate: string;
+      chequeDate: string;
+      chequeNumber: string;
+      paymentMethod: string;
+      isSplit: boolean;
+      cashAmount: number;
+      chequeAmount: number;
+      totalAmount: number;
+      status: 'PENDING' | 'PASSED' | 'BOUNCED';
+      isDueOrOverdue: boolean;
+      isUpcoming: boolean;
+      daysLabel: string;
+      notes: string;
+      itemsSummary: string;
+    }
+
+    const chequeItems: ChequeItemView[] = [];
+    const seenChequeIds = new Set<string>();
+    const seenChequeInvKeys = new Set<string>();
+
+    transactions.forEach(tx => {
+      if (isCancelledTransaction(tx)) return;
+      const parsed = parsePaymentMethod(tx.description, tx.paymentMethod, tx.chequeStatus, tx.chequeDate);
+      const method = parsed.method || tx.paymentMethod || '';
+      const isChequeLike = method === 'Cheque' || method === 'Cash + Cheque';
+      if (!isChequeLike) return;
+
+      const contact = contacts.find(c => c.id === tx.contactId);
+      const isSplit = method === 'Cash + Cheque';
+      const chequeAmount = getTransactionChequeAmount(tx, parsed);
+      const cashAmount = getTransactionCashAmount(tx, parsed);
+      const chequeDate = parsed.chequeDate || tx.chequeDate || tx.date;
+      const status: 'PENDING' | 'PASSED' | 'BOUNCED' =
+        parsed.chequeStatus === 'BOUNCED' || tx.chequeStatus === 'BOUNCED'
+          ? 'BOUNCED'
+          : isPendingCheque(tx)
+          ? 'PENDING'
+          : 'PASSED';
+
+      const invNo = getConsistentInvoiceNo(tx);
+      const linkedInv = extractLinkedInvoiceNo(tx);
+      const items = parsed.items && parsed.items.length > 0 ? parsed.items : extractCashbookItems(tx.description).items;
+      const itemsSummary = formatCashbookItemsSummary(items);
+
+      seenChequeIds.add(tx.id);
+      if (linkedInv) seenChequeInvKeys.add(`${linkedInv}::${tx.contactId}`);
+
+      chequeItems.push({
+        id: tx.id,
+        tx,
+        contact,
+        contactName: contact?.name || 'Customer',
+        contactPhone: contact?.phone || '',
+        invoiceNo: invNo,
+        saleDate: tx.date,
+        chequeDate,
+        chequeNumber: parsed.chequeNumber || tx.chequeNumber || '',
+        paymentMethod: method,
+        isSplit,
+        cashAmount,
+        chequeAmount,
+        totalAmount: Number(tx.amount) || 0,
+        status,
+        isDueOrOverdue: status === 'PENDING' && chequeDate <= todayStr,
+        isUpcoming: status === 'PENDING' && chequeDate > todayStr,
+        daysLabel: getDaysRemaining(chequeDate, todayStr),
+        notes: parsed.cleanNotes || '',
+        itemsSummary
+      });
+    });
+
+    cashbookEntries.forEach(entry => {
+      if ((entry.type as string) === 'EXPENSE' || isCancelledCashbookEntry(entry)) return;
+      const isChequeLike = entry.paymentMethod === 'Cheque' || entry.paymentMethod === 'Cash + Cheque';
+      if (!isChequeLike) return;
+      if (seenChequeIds.has(entry.id)) return;
+
+      const linkedInv = extractLinkedInvoiceNo(entry);
+      if (linkedInv && entry.contactId && seenChequeInvKeys.has(`${linkedInv}::${entry.contactId}`)) return;
+
+      const parsed = parsePaymentMethod(entry.description, entry.paymentMethod);
+      const isSplit = entry.paymentMethod === 'Cash + Cheque';
+      const split = getCashbookEntryPaymentSplit(entry);
+      const chequeAmount = isSplit ? split.cheque : (Number(entry.amount) || 0);
+      const cashAmount = isSplit ? split.cash : 0;
+      const dueDateMatch = entry.description?.match(/(?:Due|Date):\s*(\d{4}-\d{2}-\d{2})/i);
+      const chequeDate = parsed.chequeDate || (dueDateMatch ? dueDateMatch[1] : entry.date);
+      const status: 'PENDING' | 'PASSED' | 'BOUNCED' = isBouncedCashbookEntry(entry)
+        ? 'BOUNCED'
+        : isPendingCashbookEntry(entry)
+        ? 'PENDING'
+        : 'PASSED';
+
+      const contact = entry.contactId
+        ? contacts.find(c => c.id === entry.contactId)
+        : contacts.find(c => entry.contactName && c.name.toLowerCase() === entry.contactName.toLowerCase());
+      const items = entry.items && entry.items.length > 0 ? entry.items : extractCashbookItems(entry.description).items;
+
+      seenChequeIds.add(entry.id);
+      chequeItems.push({
+        id: entry.id,
+        entry,
+        contact,
+        contactName: entry.contactName || contact?.name || 'Customer',
+        contactPhone: contact?.phone || '',
+        invoiceNo: getConsistentInvoiceNo(entry),
+        saleDate: entry.date,
+        chequeDate,
+        chequeNumber: parsed.chequeNumber || '',
+        paymentMethod: entry.paymentMethod,
+        isSplit,
+        cashAmount,
+        chequeAmount,
+        totalAmount: Number(entry.amount) || 0,
+        status,
+        isDueOrOverdue: status === 'PENDING' && chequeDate <= todayStr,
+        isUpcoming: status === 'PENDING' && chequeDate > todayStr,
+        daysLabel: getDaysRemaining(chequeDate, todayStr),
+        notes: parsed.cleanNotes || stripCashbookItems(entry.description || ''),
+        itemsSummary: formatCashbookItemsSummary(items)
+      });
+    });
+
+    const dueOrOverdueCheques = chequeItems
+      .filter(c => c.isDueOrOverdue)
+      .sort((a, b) => a.chequeDate.localeCompare(b.chequeDate));
+
+    const upcomingCheques = chequeItems
+      .filter(c => c.isUpcoming)
+      .sort((a, b) => a.chequeDate.localeCompare(b.chequeDate));
+
+    const passedCheques = chequeItems
+      .filter(c => c.status === 'PASSED')
+      .sort((a, b) => b.chequeDate.localeCompare(a.chequeDate));
+
+    const dueChequesTotal = dueOrOverdueCheques.reduce((s, c) => s + c.chequeAmount, 0);
+    const upcomingChequesTotal = upcomingCheques.reduce((s, c) => s + c.chequeAmount, 0);
+
+    const filteredCheques = chequeItems
+      .filter(c => {
+        if (invChequeStatusFilter === 'DUE_UPCOMING' && c.status !== 'PENDING') return false;
+        if (invChequeStatusFilter === 'PASSED' && c.status !== 'PASSED') return false;
+        if (invChequeStatusFilter === 'BOUNCED' && c.status !== 'BOUNCED') return false;
+        if (invDateFilter !== 'ALL' && !matchesDateFilter(c.chequeDate) && !matchesDateFilter(c.saleDate)) return false;
+        if (searchLower) {
+          const hit =
+            c.contactName.toLowerCase().includes(searchLower) ||
+            c.contactPhone.toLowerCase().includes(searchLower) ||
+            c.invoiceNo.toLowerCase().includes(searchLower) ||
+            c.chequeNumber.toLowerCase().includes(searchLower) ||
+            c.notes.toLowerCase().includes(searchLower) ||
+            c.itemsSummary.toLowerCase().includes(searchLower);
+          if (!hit) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => {
+        if (invChequeStatusFilter === 'DUE_UPCOMING' || (a.status === 'PENDING' && b.status === 'PENDING')) {
+          return a.chequeDate.localeCompare(b.chequeDate);
+        }
+        if (a.status === 'PENDING' && b.status !== 'PENDING') return -1;
+        if (a.status !== 'PENDING' && b.status === 'PENDING') return 1;
+        return b.chequeDate.localeCompare(a.chequeDate);
+      });
+
+    // 2. Collect Unpaid / Partially Paid Customer Credit Invoices (Awaiting Credit Payment)
+    interface UnpaidCreditInvoiceItem {
+      tx: Transaction;
+      contact: Contact;
+      invoiceNo: string;
+      date: string;
+      billAmount: number;
+      paidAmount: number;
+      pendingChequeAmount: number;
+      currentDue: number;
+      paymentCount: number;
+      itemsSummary: string;
+      notes: string;
+    }
+
+    const customerContactMap = new Map<string, Contact>(
+      contacts.filter(c => c.type === 'CUSTOMER').map(c => [c.id, c])
+    );
+
+    const unpaidCreditInvoices: UnpaidCreditInvoiceItem[] = [];
+    transactions.forEach(tx => {
+      if (tx.type !== 'CREDIT' || isCancelledTransaction(tx)) return;
+      const contact = customerContactMap.get(tx.contactId);
+      if (!contact) return;
+
+      const parsed = parsePaymentMethod(tx.description, tx.paymentMethod, tx.chequeStatus, tx.chequeDate);
+      const isCreditType = !parsed.method || parsed.method === 'Credit';
+      if (!isCreditType) return;
+
+      const invNo = getConsistentInvoiceNo(tx);
+      const ledger = getInvoicePaymentLedger(invNo, contact.id);
+      if (ledger.currentDue <= 0) return;
+
+      const items = parsed.items && parsed.items.length > 0 ? parsed.items : extractCashbookItems(tx.description).items;
+      unpaidCreditInvoices.push({
+        tx,
+        contact,
+        invoiceNo: invNo,
+        date: tx.date,
+        billAmount: ledger.billAmount || Number(tx.amount) || 0,
+        paidAmount: ledger.totalPaid,
+        pendingChequeAmount: ledger.totalPendingCheque,
+        currentDue: ledger.currentDue,
+        paymentCount: ledger.paymentHistory.length,
+        itemsSummary: formatCashbookItemsSummary(items),
+        notes: parsed.cleanNotes || ''
+      });
+    });
+
+    unpaidCreditInvoices.sort((a, b) => b.date.localeCompare(a.date));
+
+    const totalUnpaidCreditDue = unpaidCreditInvoices.reduce((s, item) => s + item.currentDue, 0);
+
+    const filteredUnpaidCreditInvoices = unpaidCreditInvoices.filter(item => {
+      if (!matchesDateFilter(item.date)) return false;
+      if (searchLower) {
+        const hit =
+          item.contact.name.toLowerCase().includes(searchLower) ||
+          (item.contact.phone || '').toLowerCase().includes(searchLower) ||
+          item.invoiceNo.toLowerCase().includes(searchLower) ||
+          item.itemsSummary.toLowerCase().includes(searchLower) ||
+          item.notes.toLowerCase().includes(searchLower);
+        if (!hit) return false;
       }
       return true;
-    }).sort((a, b) => {
-      const timeA = new Date(a.date).getTime();
-      const timeB = new Date(b.date).getTime();
-      if (!isNaN(timeA) && !isNaN(timeB) && timeA !== timeB) return timeB - timeA;
-      return (b.createdAt || '').localeCompare(a.createdAt || '');
     });
 
-    // Compute Today, Yesterday, and Items Sold & Profit (excluding cancelled sales, without double-counting linked credit settlements)
-    const todaySales = salesInvoices.filter(e => e.date === todayStr && !isCancelledCashbookEntry(e));
-    const todayInvSummary = calcSalesBreakdown(todaySales, false);
-    const todayTotal = todayInvSummary.totalAmount;
-    const todayChequeTotal = todayInvSummary.cheque;
-    let todayItemsSoldQty = 0;
-    let todayItemCost = 0;
-    let todayItemProfit = 0;
-    todaySales.forEach(e => {
-      const eItems = e.items && e.items.length > 0 ? e.items : extractCashbookItems(e.description).items;
-      eItems.forEach(it => {
-        const qty = Number(it.qty) || 0;
-        const cost = Number(it.cost) || 0;
-        const unitSale = getItemUnitSalePrice(it);
-        todayItemsSoldQty += qty;
-        if (cost > 0) {
-          todayItemCost += cost * qty;
-          if (unitSale > 0) todayItemProfit += (unitSale - cost) * qty;
-        }
+    // 3. Collect Credit Payments Received (Customer PAYMENT transactions)
+    interface CreditPaymentItem {
+      id: string;
+      tx?: Transaction;
+      entry?: CashbookEntry;
+      contact?: Contact;
+      contactName: string;
+      contactPhone: string;
+      date: string;
+      amount: number;
+      clearedAmount: number;
+      paymentMethod: string;
+      linkedInvoiceNo: string | null;
+      isPendingCheque: boolean;
+      isBouncedCheque: boolean;
+      chequeNumber?: string;
+      chequeDate?: string;
+      notes: string;
+    }
+
+    const creditPaymentsList: CreditPaymentItem[] = [];
+    const seenPaymentIds = new Set<string>();
+
+    transactions.forEach(tx => {
+      if (tx.type !== 'PAYMENT' || isCancelledTransaction(tx)) return;
+      const contact = customerContactMap.get(tx.contactId);
+      if (!contact) return;
+
+      const parsed = parsePaymentMethod(tx.description, tx.paymentMethod, tx.chequeStatus, tx.chequeDate);
+      const method = parsed.method || tx.paymentMethod || 'Cash';
+      const pendingChq = isPendingCheque(tx);
+      const bouncedChq = parsed.chequeStatus === 'BOUNCED' || tx.chequeStatus === 'BOUNCED';
+      const isSplit = method === 'Cash + Cheque';
+      const clearedAmount = bouncedChq ? 0 : (pendingChq ? (isSplit ? getTransactionCashAmount(tx, parsed) : 0) : (Number(tx.amount) || 0));
+
+      seenPaymentIds.add(tx.id);
+      creditPaymentsList.push({
+        id: tx.id,
+        tx,
+        contact,
+        contactName: contact.name,
+        contactPhone: contact.phone || '',
+        date: tx.date,
+        amount: Number(tx.amount) || 0,
+        clearedAmount,
+        paymentMethod: method,
+        linkedInvoiceNo: extractLinkedInvoiceNo(tx),
+        isPendingCheque: pendingChq,
+        isBouncedCheque: bouncedChq,
+        chequeNumber: parsed.chequeNumber || tx.chequeNumber,
+        chequeDate: parsed.chequeDate || tx.chequeDate,
+        notes: parsed.cleanNotes || ''
       });
     });
 
-    const yesterdaySales = salesInvoices.filter(e => e.date === yesterdayStr && !isCancelledCashbookEntry(e));
-    const yesterdayInvSummary = calcSalesBreakdown(yesterdaySales, false);
-    const yesterdayTotal = yesterdayInvSummary.totalAmount;
-    const yesterdayChequeTotal = yesterdayInvSummary.cheque;
-    let yesterdayItemsSoldQty = 0;
-    let yesterdayItemCost = 0;
-    let yesterdayItemProfit = 0;
-    yesterdaySales.forEach(e => {
-      const eItems = e.items && e.items.length > 0 ? e.items : extractCashbookItems(e.description).items;
-      eItems.forEach(it => {
-        const qty = Number(it.qty) || 0;
-        const cost = Number(it.cost) || 0;
-        const unitSale = getItemUnitSalePrice(it);
-        yesterdayItemsSoldQty += qty;
-        if (cost > 0) {
-          yesterdayItemCost += cost * qty;
-          if (unitSale > 0) yesterdayItemProfit += (unitSale - cost) * qty;
-        }
+    cashbookEntries.forEach(entry => {
+      if ((entry.type as string) === 'EXPENSE' || isCancelledCashbookEntry(entry) || isBouncedCashbookEntry(entry)) return;
+      if (!isCustomerPaymentCashbookEntry(entry) || seenPaymentIds.has(entry.id)) return;
+      const contact = entry.contactId
+        ? contacts.find(c => c.id === entry.contactId)
+        : contacts.find(c => entry.contactName && c.name.toLowerCase() === entry.contactName.toLowerCase());
+      const parsed = parsePaymentMethod(entry.description, entry.paymentMethod);
+      const pendingChq = isPendingCashbookEntry(entry);
+      const split = getCashbookEntryPaymentSplit(entry);
+      const clearedAmount = pendingChq ? (entry.paymentMethod === 'Cash + Cheque' ? split.cash : 0) : (Number(entry.amount) || 0);
+
+      seenPaymentIds.add(entry.id);
+      creditPaymentsList.push({
+        id: entry.id,
+        entry,
+        contact,
+        contactName: entry.contactName || contact?.name || 'Customer',
+        contactPhone: contact?.phone || '',
+        date: entry.date,
+        amount: Number(entry.amount) || 0,
+        clearedAmount,
+        paymentMethod: entry.paymentMethod,
+        linkedInvoiceNo: extractLinkedInvoiceNo(entry),
+        isPendingCheque: pendingChq,
+        isBouncedCheque: false,
+        chequeNumber: parsed.chequeNumber,
+        chequeDate: parsed.chequeDate,
+        notes: parsed.cleanNotes || stripCashbookItems(entry.description || '')
       });
     });
 
-    let filteredItemsSoldQty = 0;
-    let filteredItemCost = 0;
-    let filteredItemProfit = 0;
-    filteredInvoices.forEach(e => {
-      if (isCancelledCashbookEntry(e)) return;
-      const eItems = e.items && e.items.length > 0 ? e.items : extractCashbookItems(e.description).items;
-      eItems.forEach(it => {
-        const qty = Number(it.qty) || 0;
-        const cost = Number(it.cost) || 0;
-        const unitSale = getItemUnitSalePrice(it);
-        filteredItemsSoldQty += qty;
-        if (cost > 0) {
-          filteredItemCost += cost * qty;
-          if (unitSale > 0) filteredItemProfit += (unitSale - cost) * qty;
-        }
-      });
+    creditPaymentsList.sort((a, b) => b.date.localeCompare(a.date));
+
+    const totalCreditPaymentsCollected = creditPaymentsList
+      .filter(p => !p.isBouncedCheque)
+      .reduce((s, p) => s + p.clearedAmount, 0);
+
+    const filteredCreditPayments = creditPaymentsList.filter(p => {
+      if (!matchesDateFilter(p.date)) return false;
+      if (searchLower) {
+        const hit =
+          p.contactName.toLowerCase().includes(searchLower) ||
+          p.contactPhone.toLowerCase().includes(searchLower) ||
+          (p.linkedInvoiceNo || '').toLowerCase().includes(searchLower) ||
+          p.paymentMethod.toLowerCase().includes(searchLower) ||
+          (p.chequeNumber || '').toLowerCase().includes(searchLower) ||
+          p.notes.toLowerCase().includes(searchLower);
+        if (!hit) return false;
+      }
+      return true;
     });
 
-    const filteredInvSummary = calcSalesBreakdown(filteredInvoices, false);
-    const filteredChequeTotal = filteredInvSummary.cheque;
-    const totalInvoicesSum = filteredInvSummary.totalAmount;
+    const filteredDueChequesToPass = filteredCheques.filter(c => c.isDueOrOverdue);
 
     return (
       <div className="min-h-screen bg-slate-50 dark:bg-[#080d16] text-slate-800 dark:text-slate-100 flex flex-col pb-28 no-scrollbar transition-colors">
@@ -18416,12 +18685,12 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                 <ChevronLeft size={22} />
               </button>
               <div className="flex items-center gap-2">
-                <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-blue-600 to-indigo-600 text-white flex items-center justify-center font-bold shadow-sm">
-                  <Receipt size={18} />
+                <div className="w-9 h-9 rounded-xl bg-gradient-to-tr from-amber-500 via-indigo-600 to-blue-600 text-white flex items-center justify-center font-bold shadow-sm">
+                  <Landmark size={18} />
                 </div>
                 <div>
-                  <h1 className="text-lg font-black text-slate-800 dark:text-white leading-tight">Sales Details</h1>
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">{shopName || 'Ledger Book'} • Sales &amp; Invoice Billing</p>
+                  <h1 className="text-lg font-black text-slate-800 dark:text-white leading-tight">Cheques &amp; Credit Payments</h1>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold">{shopName || 'Ledger Book'} • Upcoming Cheques Due &amp; Credit Payments</p>
                 </div>
               </div>
             </div>
@@ -18434,348 +18703,131 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
               >
                 {isDarkMode ? <Sun size={18} /> : <Moon size={18} />}
               </button>
-
-              <button
-                onClick={() => setIsInstantInvoiceModalOpen(true)}
-                className="px-3 py-2 bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white rounded-xl transition-all shadow-sm active:scale-95 flex items-center gap-1.5 text-xs font-bold"
-              >
-                <Plus size={16} />
-                <span>Add Sale</span>
-              </button>
             </div>
           </div>
         </header>
 
         {/* Content Body */}
         <div className="p-4 max-w-5xl mx-auto w-full space-y-4">
-          {/* Top Metrics Cards: Today Sale, Yesterday Sale, Items Sold & Profit, Selected View Total */}
+          {/* Top Summary KPI Cards */}
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-            {/* Today Sale */}
+            {/* Due / Overdue Cheques */}
             <div
-              onClick={() => setInvDateFilter('TODAY')}
+              onClick={() => {
+                setInvSectionTab('CHEQUES');
+                setInvChequeStatusFilter('DUE_UPCOMING');
+              }}
               className={`bg-white dark:bg-[#131b2a] rounded-2xl p-4 border shadow-xs flex flex-col justify-between cursor-pointer transition-all ${
-                invDateFilter === 'TODAY'
-                  ? 'border-emerald-500 ring-2 ring-emerald-500/20'
-                  : 'border-emerald-100 dark:border-[#1e2a3c] hover:border-emerald-400'
+                invSectionTab === 'CHEQUES' && invChequeStatusFilter === 'DUE_UPCOMING'
+                  ? 'border-amber-500 ring-2 ring-amber-500/20'
+                  : 'border-amber-200/80 dark:border-[#1e2a3c] hover:border-amber-400'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-extrabold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Today Sale</span>
-                <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
-                  <TrendingUp size={16} />
+                <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Due / Overdue Cheques</span>
+                <div className="w-8 h-8 rounded-xl bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                  <Clock size={16} />
                 </div>
               </div>
               <div className="mt-2">
-                <h3 className="text-2xl font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
-                  LKR {todayTotal.toLocaleString()}
+                <h3 className="text-2xl font-black text-amber-600 dark:text-amber-400 tabular-nums">
+                  LKR {dueChequesTotal.toLocaleString()}
                 </h3>
-                {todayChequeTotal > 0 && (
-                  <p className="text-[10px] font-bold text-amber-700 dark:text-amber-300 mt-0.5 tabular-nums">
-                    Incl. Cheque: LKR {todayChequeTotal.toLocaleString()}
-                  </p>
-                )}
-                <div className="flex items-center justify-between gap-2 mt-1.5 pt-1.5 border-t border-slate-100 dark:border-[#1e2a3c] text-[11px] font-bold tabular-nums">
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {todayItemsSoldQty > 0 ? `${todayItemsSoldQty} pcs sold` : `${todaySales.length} sale${todaySales.length === 1 ? '' : 's'}`}
-                  </span>
-                  {todayItemCost > 0 && (
-                    <span className={`font-extrabold ${todayItemProfit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600'}`}>
-                      Profit: {todayItemProfit >= 0 ? '+' : ''}LKR {todayItemProfit.toLocaleString()}
-                    </span>
-                  )}
-                </div>
+                <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mt-1">
+                  {dueOrOverdueCheques.length} cheque{dueOrOverdueCheques.length === 1 ? '' : 's'} ready to pass
+                </p>
               </div>
             </div>
 
-            {/* Yesterday Sale */}
+            {/* Upcoming Cheques Due */}
             <div
-              onClick={() => setInvDateFilter('YESTERDAY')}
+              onClick={() => {
+                setInvSectionTab('CHEQUES');
+                setInvChequeStatusFilter('DUE_UPCOMING');
+              }}
               className={`bg-white dark:bg-[#131b2a] rounded-2xl p-4 border shadow-xs flex flex-col justify-between cursor-pointer transition-all ${
-                invDateFilter === 'YESTERDAY'
-                  ? 'border-blue-500 ring-2 ring-blue-500/20'
-                  : 'border-blue-100 dark:border-[#1e2a3c] hover:border-blue-400'
+                invSectionTab === 'CHEQUES'
+                  ? 'border-indigo-500 ring-2 ring-indigo-500/20'
+                  : 'border-indigo-100 dark:border-[#1e2a3c] hover:border-indigo-400'
               }`}
             >
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-extrabold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Yesterday Sale</span>
-                <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 flex items-center justify-center">
-                  <Calendar size={16} />
-                </div>
-              </div>
-              <div className="mt-2">
-                <h3 className="text-2xl font-black text-blue-600 dark:text-blue-400 tabular-nums">
-                  LKR {yesterdayTotal.toLocaleString()}
-                </h3>
-                {yesterdayChequeTotal > 0 && (
-                  <p className="text-[10px] font-bold text-amber-700 dark:text-amber-300 mt-0.5 tabular-nums">
-                    Incl. Cheque: LKR {yesterdayChequeTotal.toLocaleString()}
-                  </p>
-                )}
-                <div className="flex items-center justify-between gap-2 mt-1.5 pt-1.5 border-t border-slate-100 dark:border-[#1e2a3c] text-[11px] font-bold tabular-nums">
-                  <span className="text-slate-500 dark:text-slate-400">
-                    {yesterdayItemsSoldQty > 0 ? `${yesterdayItemsSoldQty} pcs sold` : `${yesterdaySales.length} sale${yesterdaySales.length === 1 ? '' : 's'}`}
-                  </span>
-                  {yesterdayItemCost > 0 && (
-                    <span className={`font-extrabold ${yesterdayItemProfit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600'}`}>
-                      Profit: {yesterdayItemProfit >= 0 ? '+' : ''}LKR {yesterdayItemProfit.toLocaleString()}
-                    </span>
-                  )}
-                </div>
-              </div>
-            </div>
-
-            {/* Items Sold & Profit */}
-            <div className="bg-white dark:bg-[#131b2a] rounded-2xl p-4 border border-slate-200 dark:border-[#1e2a3c] shadow-xs flex flex-col justify-between">
-              <div className="flex items-center justify-between">
-                <span className="text-[10px] font-extrabold text-slate-400 dark:text-slate-400 uppercase tracking-wider">Items Sold &amp; Profit</span>
+                <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Upcoming Cheques Due</span>
                 <div className="w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
-                  <Package size={16} />
+                  <CalendarClock size={16} />
                 </div>
               </div>
               <div className="mt-2">
                 <h3 className="text-2xl font-black text-indigo-600 dark:text-indigo-400 tabular-nums">
-                  {filteredItemsSoldQty > 0 ? `${filteredItemsSoldQty} pcs` : `${filteredInvoices.length} tx`}
+                  LKR {upcomingChequesTotal.toLocaleString()}
                 </h3>
-                {filteredItemCost > 0 ? (
-                  <div className="flex items-center justify-between gap-2 mt-1.5 pt-1.5 border-t border-slate-100 dark:border-[#1e2a3c] tabular-nums">
-                    <div>
-                      <span className="text-[10px] font-bold uppercase text-slate-400 block">Cost</span>
-                      <span className="text-xs font-extrabold text-rose-600 dark:text-rose-400">
-                        LKR {filteredItemCost.toLocaleString()}
-                      </span>
-                    </div>
-                    <div className="text-right">
-                      <span className="text-[10px] font-bold uppercase text-slate-400 block">Profit</span>
-                      <span className={`text-sm font-black ${filteredItemProfit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600'}`}>
-                        {filteredItemProfit >= 0 ? '+' : ''}LKR {filteredItemProfit.toLocaleString()}
-                      </span>
-                    </div>
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold mt-1">
-                    Across filtered sales
-                  </p>
-                )}
+                <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mt-1">
+                  {upcomingCheques.length} upcoming{upcomingCheques[0] ? ` • Next: ${formatDisplayDate(upcomingCheques[0].chequeDate)}` : ''}
+                </p>
               </div>
             </div>
 
-            {/* Selected Period Total Sales */}
-            <div className="bg-gradient-to-br from-indigo-600 to-blue-700 text-white rounded-2xl p-4 border border-indigo-500 shadow-xs flex flex-col justify-between">
+            {/* Unpaid Credit Balance */}
+            <div
+              onClick={() => {
+                setInvSectionTab('CREDIT_PAYMENTS');
+                setInvCreditFilter('UNPAID_DUE');
+              }}
+              className={`bg-white dark:bg-[#131b2a] rounded-2xl p-4 border shadow-xs flex flex-col justify-between cursor-pointer transition-all ${
+                invSectionTab === 'CREDIT_PAYMENTS' && invCreditFilter === 'UNPAID_DUE'
+                  ? 'border-rose-500 ring-2 ring-rose-500/20'
+                  : 'border-rose-100 dark:border-[#1e2a3c] hover:border-rose-400'
+              }`}
+            >
               <div className="flex items-center justify-between">
-                <span className="text-[10px] font-extrabold text-white/80 uppercase tracking-wider">Period Sales Total</span>
+                <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Pending Credit Due</span>
+                <div className="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center">
+                  <AlertCircle size={16} />
+                </div>
+              </div>
+              <div className="mt-2">
+                <h3 className="text-2xl font-black text-rose-600 dark:text-rose-400 tabular-nums">
+                  LKR {totalUnpaidCreditDue.toLocaleString()}
+                </h3>
+                <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400 mt-1">
+                  {unpaidCreditInvoices.length} unpaid credit invoice{unpaidCreditInvoices.length === 1 ? '' : 's'}
+                </p>
+              </div>
+            </div>
+
+            {/* Credit Payments Collected */}
+            <div
+              onClick={() => {
+                setInvSectionTab('CREDIT_PAYMENTS');
+                setInvCreditFilter('PAYMENTS');
+              }}
+              className="bg-gradient-to-br from-emerald-600 to-teal-700 text-white rounded-2xl p-4 border border-emerald-500 shadow-xs flex flex-col justify-between cursor-pointer transition-all hover:opacity-95"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-extrabold text-white/85 uppercase tracking-wider">Credit Payments Collected</span>
                 <div className="w-8 h-8 rounded-xl bg-white/20 text-white flex items-center justify-center">
-                  <Wallet size={16} />
+                  <Banknote size={16} />
                 </div>
               </div>
               <div className="mt-2">
                 <h3 className="text-2xl font-black text-white tabular-nums">
-                  LKR {totalInvoicesSum.toLocaleString()}
+                  LKR {totalCreditPaymentsCollected.toLocaleString()}
                 </h3>
-                <p className="text-[10px] text-white/85 font-semibold mt-0.5 tabular-nums">
-                  {filteredInvSummary.billedCount} sale{filteredInvSummary.billedCount === 1 ? '' : 's'}
-                  {filteredInvSummary.settlementCount > 0 ? ` • ${filteredInvSummary.settlementCount} credit payment${filteredInvSummary.settlementCount === 1 ? '' : 's'}` : ''}
-                  {filteredChequeTotal > 0 ? ` • Cheque: LKR ${filteredChequeTotal.toLocaleString()}` : ''}
+                <p className="text-[11px] font-semibold text-white/85 mt-1">
+                  {creditPaymentsList.length} credit payment{creditPaymentsList.length === 1 ? '' : 's'} • {passedCheques.length} cheque{passedCheques.length === 1 ? '' : 's'} passed
                 </p>
               </div>
             </div>
           </div>
 
-          {/* Quick Sales Details Bill Creation Card */}
-          <div className="bg-white dark:bg-[#131b2a] p-4 sm:p-5 rounded-3xl border border-slate-200/80 dark:border-[#1e2a3c] shadow-xs space-y-4">
-            <div className="flex items-center justify-between border-b border-slate-100 dark:border-[#1e2a3c] pb-3">
-              <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400 flex items-center justify-center">
-                  <Receipt size={17} />
-                </div>
-                <div>
-                  <h3 className="font-extrabold text-sm text-slate-900 dark:text-slate-100">⚡ Quick Sales Details Bill</h3>
-                  <p className="text-[10px] text-slate-400 font-medium">Issue receipt &amp; record directly into Sales Details</p>
-                </div>
-              </div>
-              <span className="text-[10px] font-mono font-bold bg-slate-100 dark:bg-[#1a2538] text-slate-700 dark:text-slate-300 px-2 py-0.5 rounded-md">
-                #{instInvInvoiceNo}
-              </span>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              {/* Amount */}
-              <div className="sm:col-span-1 space-y-1">
-                <label className="text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-                  Amount (LKR) *
-                </label>
-                <div className="relative">
-                  <span className="absolute left-3 top-1/2 -translate-y-1/2 font-black text-slate-400 text-sm">
-                    LKR
-                  </span>
-                  <input
-                    type="number"
-                    step="any"
-                    value={instInvAmount}
-                    onChange={e => setInstInvAmount(e.target.value)}
-                    placeholder="0.00"
-                    className="w-full pl-12 pr-3 py-2.5 bg-emerald-50/40 dark:bg-emerald-950/20 border border-emerald-300 dark:border-emerald-700/60 rounded-xl text-lg font-black text-emerald-700 dark:text-emerald-400 outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-
-              {/* Customer Name */}
-              <div className="sm:col-span-1 space-y-1">
-                <label className="text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-                  Customer Name
-                </label>
-                <input
-                  type="text"
-                  value={instInvCustomerName}
-                  onChange={e => setInstInvCustomerName(e.target.value)}
-                  placeholder="e.g. Kasun / Walk-in"
-                  className="w-full bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-[#26354d] rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
-                />
-              </div>
-
-              {/* Customer Phone */}
-              <div className="sm:col-span-1 space-y-1">
-                <label className="text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-                  Phone (for WhatsApp)
-                </label>
-                <input
-                  type="text"
-                  value={instInvCustomerPhone}
-                  onChange={e => setInstInvCustomerPhone(e.target.value)}
-                  placeholder="e.g. 0771234567"
-                  className="w-full bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-[#26354d] rounded-xl px-3 py-2.5 text-xs font-semibold text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {/* Category */}
-              <div className="space-y-1">
-                <label className="text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-                  Category
-                </label>
-                <select
-                  value={instInvCategory}
-                  onChange={e => setInstInvCategory(e.target.value)}
-                  className="w-full bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-[#26354d] rounded-xl px-3 py-2 text-xs font-bold text-slate-800 dark:text-slate-100 outline-none"
-                >
-                  <option value="">-- Select Category (Optional) --</option>
-                  {Array.from(new Set([...userItemCategories, ...existingCategories])).map(cat => (
-                    <option key={cat} value={cat}>{cat}</option>
-                  ))}
-                </select>
-              </div>
-
-              {/* Description */}
-              <div className="space-y-1">
-                <label className="text-[10px] font-extrabold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
-                  Items / Description
-                </label>
-                <input
-                  type="text"
-                  value={instInvDescription}
-                  onChange={e => setInstInvDescription(e.target.value)}
-                  placeholder="e.g. iPhone Display + Charger"
-                  className="w-full bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-[#26354d] rounded-xl px-3 py-2 text-xs font-medium text-slate-800 dark:text-slate-100 outline-none focus:border-blue-500"
-                />
-              </div>
-            </div>
-
-            {/* Payment Method Selector Chips */}
-            <div className="flex items-center justify-between gap-2 flex-wrap pt-1">
-              <div className="flex items-center gap-1.5 flex-wrap">
-                <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider mr-1">Paid With:</span>
-                {[
-                  { id: 'Cash', icon: Banknote },
-                  { id: 'Card', icon: CreditCard },
-                  { id: 'Bank Transfer', icon: Building2 },
-                  { id: 'Cheque', icon: Landmark }
-                ].map(({ id, icon: Icon }) => (
-                  <button
-                    key={id}
-                    type="button"
-                    onClick={() => setInstInvPaymentMethod(id as PaymentMethod)}
-                    className={`py-1 px-2.5 rounded-lg text-xs font-bold border transition-all flex items-center gap-1 ${
-                      instInvPaymentMethod === id
-                        ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
-                        : 'bg-white dark:bg-[#1a2538] text-slate-700 dark:text-slate-300 border-slate-200 dark:border-[#26354d] hover:bg-slate-50'
-                    }`}
-                  >
-                    <Icon size={12} />
-                    <span>{id}</span>
-                  </button>
-                ))}
-              </div>
-
-              {instInvPaymentMethod === 'Cheque' && (
-                <div className="w-full grid grid-cols-1 sm:grid-cols-2 gap-2 pt-2 animate-in fade-in duration-150">
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase">Cheque Number</label>
-                    <input
-                      type="text"
-                      value={instInvChequeNumber}
-                      onChange={e => setInstInvChequeNumber(e.target.value)}
-                      placeholder="#123456"
-                      className="w-full bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-[#26354d] rounded-xl px-3 py-1.5 text-xs font-mono font-bold text-slate-800 dark:text-slate-100 outline-none focus:border-amber-500"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="text-[10px] font-bold text-amber-700 dark:text-amber-400 uppercase">Cheque Due Date</label>
-                    <input
-                      type="date"
-                      value={instInvChequeDueDate}
-                      onChange={e => setInstInvChequeDueDate(e.target.value)}
-                      className="w-full bg-amber-50/70 dark:bg-[#1a2538] border border-amber-200 dark:border-amber-800/60 rounded-xl px-3 py-1.5 text-xs font-bold text-slate-800 dark:text-slate-100 outline-none focus:border-amber-500"
-                    />
-                  </div>
-                </div>
-              )}
-
-              {/* Action Buttons */}
-              <div className="flex items-center gap-2 flex-wrap">
-                <button
-                  type="button"
-                  disabled={isSubmitting || !instInvAmount || parseFloat(instInvAmount) <= 0}
-                  onClick={() => handleCreateInstantInvoice('POS')}
-                  className="px-3 py-2 bg-slate-900 hover:bg-black text-white rounded-xl text-xs font-bold shadow-sm active:scale-95 transition-all flex items-center gap-1.5 disabled:opacity-50"
-                  title="Generate, Save Sale & Print POS 80mm Receipt"
-                >
-                  <Printer size={14} />
-                  <span>Print POS (80mm)</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={isSubmitting || !instInvAmount || parseFloat(instInvAmount) <= 0}
-                  onClick={() => handleCreateInstantInvoice('A4')}
-                  className="px-3 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm active:scale-95 transition-all flex items-center gap-1.5 disabled:opacity-50"
-                  title="Generate, Save Sale & Open A4 PDF"
-                >
-                  <FileText size={14} />
-                  <span>A4 PDF</span>
-                </button>
-
-                <button
-                  type="button"
-                  disabled={isSubmitting || !instInvAmount || parseFloat(instInvAmount) <= 0}
-                  onClick={() => handleCreateInstantInvoice('WHATSAPP')}
-                  className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold shadow-sm active:scale-95 transition-all flex items-center gap-1.5 disabled:opacity-50"
-                  title="Save & Share directly via WhatsApp"
-                >
-                  <Share2 size={14} />
-                  <span className="hidden sm:inline">WhatsApp</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {/* Search & Period Filter Bar */}
+          {/* Search, Section Tabs & Period Filter Bar */}
           <div className="bg-white dark:bg-[#131b2a] p-3 rounded-2xl border border-slate-200/80 dark:border-[#1e2a3c] shadow-xs space-y-2.5">
-            <div className="flex items-center gap-2">
-              <div className="bg-slate-100 dark:bg-[#1a2538] rounded-xl px-3 py-2 flex items-center flex-1 border border-transparent focus-within:border-blue-400 focus-within:bg-white dark:focus-within:bg-[#131b2a] transition-all">
+            <div className="flex items-center gap-2 flex-wrap">
+              <div className="bg-slate-100 dark:bg-[#1a2538] rounded-xl px-3 py-2 flex items-center flex-1 min-w-[200px] border border-transparent focus-within:border-blue-400 focus-within:bg-white dark:focus-within:bg-[#131b2a] transition-all">
                 <Search size={16} className="text-slate-400 mr-2 shrink-0" />
                 <input
                   type="text"
-                  placeholder="Search by ref #, customer name, phone, or items..."
+                  placeholder="Search by customer, cheque #, invoice #, or item..."
                   value={invSearchQuery}
                   onChange={e => setInvSearchQuery(e.target.value)}
                   className="bg-transparent outline-none text-xs w-full text-slate-800 dark:text-slate-100 placeholder:text-slate-400 font-medium"
@@ -18788,261 +18840,592 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
               </div>
             </div>
 
-            {/* Date Filter Buttons */}
-            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
-              {[
-                { id: 'TODAY', label: 'Today' },
-                { id: 'YESTERDAY', label: 'Yesterday' },
-                { id: 'THIS_WEEK', label: 'This Week' },
-                { id: 'THIS_MONTH', label: 'This Month' },
-                { id: 'ALL', label: 'All Sales' },
-              ].map(f => (
-                <button
-                  key={f.id}
-                  onClick={() => setInvDateFilter(f.id as any)}
-                  className={`py-1.5 px-3 rounded-xl text-xs font-bold transition-all shrink-0 border ${
-                    invDateFilter === f.id
-                      ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                      : 'bg-white dark:bg-[#1a2538] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#26354d] hover:bg-slate-50'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
+            {/* Section View Switcher */}
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {[
+                  { id: 'ALL', label: 'All (Cheques & Credit)' },
+                  { id: 'CHEQUES', label: `Cheques (${dueOrOverdueCheques.length + upcomingCheques.length} Pending)` },
+                  { id: 'CREDIT_PAYMENTS', label: `Credit Payments (${unpaidCreditInvoices.length} Due • ${creditPaymentsList.length} Paid)` },
+                ].map(tab => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setInvSectionTab(tab.id as any)}
+                    className={`py-1.5 px-3 rounded-xl text-xs font-bold transition-all shrink-0 border ${
+                      invSectionTab === tab.id
+                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                        : 'bg-slate-50 dark:bg-[#1a2538] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#26354d] hover:bg-slate-100'
+                    }`}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="flex items-center gap-1 overflow-x-auto no-scrollbar">
+                {[
+                  { id: 'ALL', label: 'All Dates' },
+                  { id: 'TODAY', label: 'Today' },
+                  { id: 'YESTERDAY', label: 'Yesterday' },
+                  { id: 'THIS_WEEK', label: 'This Week' },
+                  { id: 'THIS_MONTH', label: 'This Month' },
+                ].map(f => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setInvDateFilter(f.id as any)}
+                    className={`py-1 px-2.5 rounded-lg text-[11px] font-bold transition-all shrink-0 border ${
+                      invDateFilter === f.id
+                        ? 'bg-blue-600 text-white border-blue-600 shadow-2xs'
+                        : 'bg-white dark:bg-[#1a2538] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#26354d] hover:bg-slate-50'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
             </div>
           </div>
 
-          {/* Sales List */}
-          {filteredInvoices.length === 0 ? (
-            <div className="bg-white dark:bg-[#131b2a] rounded-3xl p-8 border border-slate-200/90 dark:border-[#1e2a3c] text-center space-y-4 shadow-xs">
-              <div className="w-16 h-16 rounded-3xl bg-blue-50 dark:bg-blue-950/50 text-blue-600 dark:text-blue-400 mx-auto flex items-center justify-center">
-                <Receipt size={32} />
+          {/* SECTION 1: UPCOMING & DUE CHEQUES */}
+          {(invSectionTab === 'ALL' || invSectionTab === 'CHEQUES') && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-xl bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 flex items-center justify-center">
+                    <Landmark size={16} />
+                  </div>
+                  <div>
+                    <h2 className="text-sm font-black text-slate-900 dark:text-white">
+                      Upcoming Cheques Due &amp; Cheque Clearance
+                    </h2>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                      Track maturity dates, overdue cheques, and clear cheques without shifting original sale dates.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { id: 'DUE_UPCOMING', label: `Due & Upcoming (${dueOrOverdueCheques.length + upcomingCheques.length})` },
+                    { id: 'PASSED', label: `Passed (${passedCheques.length})` },
+                    { id: 'BOUNCED', label: 'Bounced' },
+                    { id: 'ALL', label: `All (${chequeItems.length})` },
+                  ].map(cf => (
+                    <button
+                      key={cf.id}
+                      type="button"
+                      onClick={() => setInvChequeStatusFilter(cf.id as any)}
+                      className={`py-1 px-2.5 rounded-lg text-[11px] font-bold border transition-all ${
+                        invChequeStatusFilter === cf.id
+                          ? 'bg-amber-600 text-white border-amber-600 shadow-2xs'
+                          : 'bg-white dark:bg-[#131b2a] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#1e2a3c] hover:bg-slate-50'
+                      }`}
+                    >
+                      {cf.label}
+                    </button>
+                  ))}
+
+                  {filteredDueChequesToPass.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        for (const chq of filteredDueChequesToPass) {
+                          if (chq.tx) await handleQuickPassCheque(chq.tx);
+                          else if (chq.entry) await handlePassChequeFromCashbook(chq.entry);
+                        }
+                      }}
+                      className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-[11px] font-bold flex items-center gap-1 shadow-xs active:scale-95 transition-all"
+                    >
+                      <CheckCircle2 size={12} />
+                      <span>Pass All Due ({filteredDueChequesToPass.length})</span>
+                    </button>
+                  )}
+                </div>
               </div>
-              <div className="max-w-sm mx-auto">
-                <h3 className="text-base font-extrabold text-slate-800 dark:text-slate-100">No Sales Found</h3>
-                <p className="text-xs text-slate-400 mt-1">
-                  Use the quick bill creator above or tap &ldquo;Add Sale&rdquo; to record a sale and issue a receipt.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => setIsInstantInvoiceModalOpen(true)}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold shadow-sm transition-all active:scale-95 inline-flex items-center gap-1.5"
-              >
-                <Plus size={15} />
-                <span>Add Sales Details</span>
-              </button>
-            </div>
-          ) : (
-            <div className="space-y-2.5">
-              {filteredInvoices.map(inv => {
-                const isChequeLike = inv.paymentMethod === 'Cheque' || inv.paymentMethod === 'Cash + Cheque';
-                const isPendingChq = isPendingCashbookEntry(inv);
-                const refDisplay = getConsistentInvoiceNo(inv);
-                const cancelMeta = getCashbookCancelMeta(inv);
-                const isCancelledInv = cancelMeta.isCancelled;
 
-                return (
-                  <div
-                    key={inv.id}
-                    className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 shadow-xs transition-all ${
-                      isCancelledInv
-                        ? 'bg-rose-50/50 dark:bg-rose-950/15 border-rose-200 dark:border-rose-800/50'
-                        : 'bg-white dark:bg-[#131b2a] border-slate-200/90 dark:border-[#1e2a3c] hover:border-blue-300 dark:hover:border-blue-700'
-                    }`}
-                  >
-                    <div className="flex items-center gap-3 overflow-hidden">
-                      <div className={`w-10 h-10 rounded-2xl text-white flex items-center justify-center shrink-0 shadow-xs ${
-                        isCancelledInv
-                          ? 'bg-rose-600'
-                          : 'bg-gradient-to-tr from-blue-500 to-indigo-600'
-                      }`}>
-                        {isCancelledInv ? <RotateCcw size={18} /> : <Receipt size={20} />}
-                      </div>
-
-                      <div className="overflow-hidden">
-                        <div className="flex items-center gap-1.5 flex-wrap">
-                          {isCancelledInv && (
-                            <span className="text-[10px] font-black px-2 py-0.5 rounded-md uppercase tracking-wider bg-rose-600 text-white inline-flex items-center gap-1">
-                              <RotateCcw size={10} />
-                              CANCELLED
-                            </span>
-                          )}
-                          <span className="font-mono text-[10px] font-extrabold bg-blue-50 dark:bg-blue-950/60 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 px-2 py-0.5 rounded-md">
-                            #{refDisplay}
-                          </span>
-
-                          {inv.category && (
-                            <span className={`text-[10px] font-extrabold px-2 py-0.5 rounded-md uppercase border ${
-                              isCancelledInv
-                                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
-                                : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
-                            }`}>
-                              {inv.category}
-                            </span>
-                          )}
-
-                          <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-1 ${
-                            inv.paymentMethod === 'Bank Transfer'
-                              ? 'bg-blue-50 text-blue-700 border-blue-200'
-                              : inv.paymentMethod === 'Card'
-                              ? 'bg-purple-50 text-purple-700 border-purple-200'
-                              : inv.paymentMethod === 'Cheque'
-                              ? 'bg-amber-50 text-amber-800 border-amber-300'
-                              : inv.paymentMethod === 'Cash + Cheque'
-                              ? 'bg-indigo-50 text-indigo-800 border-indigo-300'
-                              : 'bg-slate-100 text-slate-700 border-slate-200'
+              {filteredCheques.length === 0 ? (
+                <div className="bg-white dark:bg-[#131b2a] rounded-2xl p-6 border border-slate-200/80 dark:border-[#1e2a3c] text-center">
+                  <Landmark size={26} className="mx-auto text-slate-400 mb-2" />
+                  <p className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                    {invChequeStatusFilter === 'DUE_UPCOMING'
+                      ? 'No pending or upcoming cheques due right now'
+                      : 'No matching cheques found'}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {filteredCheques.map(chq => {
+                    const isPending = chq.status === 'PENDING';
+                    const isOverdueOrDueToday = chq.isDueOrOverdue;
+                    return (
+                      <div
+                        key={chq.id}
+                        className={`p-3.5 rounded-2xl border flex items-center justify-between gap-3 shadow-xs transition-all flex-wrap sm:flex-nowrap ${
+                          isOverdueOrDueToday
+                            ? 'bg-amber-50/70 dark:bg-amber-950/20 border-amber-300 dark:border-amber-700/60'
+                            : chq.isUpcoming
+                            ? 'bg-indigo-50/40 dark:bg-indigo-950/15 border-indigo-200 dark:border-indigo-800/50'
+                            : chq.status === 'BOUNCED'
+                            ? 'bg-rose-50/50 dark:bg-rose-950/15 border-rose-200 dark:border-rose-800/50'
+                            : 'bg-white dark:bg-[#131b2a] border-slate-200/90 dark:border-[#1e2a3c]'
+                        }`}
+                      >
+                        <div className="flex items-center gap-3 overflow-hidden min-w-0 flex-1">
+                          <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 shadow-xs ${
+                            isOverdueOrDueToday
+                              ? 'bg-amber-600 text-white'
+                              : chq.isUpcoming
+                              ? 'bg-indigo-600 text-white'
+                              : chq.status === 'BOUNCED'
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-emerald-600 text-white'
                           }`}>
-                            {inv.paymentMethod === 'Bank Transfer' ? <Building2 size={10} /> :
-                             inv.paymentMethod === 'Card' ? <CreditCard size={10} /> :
-                             isChequeLike ? <Landmark size={10} /> :
-                             <Banknote size={10} />}
-                            {inv.paymentMethod}
-                          </span>
+                            {isPending ? <Clock size={18} /> : chq.status === 'BOUNCED' ? <AlertTriangle size={18} /> : <CheckCircle2 size={18} />}
+                          </div>
 
-                          {!isCancelledInv && isChequeLike && (
-                            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-1 ${
-                              isPendingChq
-                                ? 'bg-amber-50 text-amber-800 border-amber-200'
-                                : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                            }`}>
-                              {isPendingChq ? <Clock size={10} /> : <CheckCircle2 size={10} />}
-                              {isPendingChq ? 'Pending' : 'Passed'}
-                            </span>
-                          )}
+                          <div className="overflow-hidden min-w-0">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className="font-mono text-[10px] font-extrabold bg-slate-100 dark:bg-[#1a2538] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#26354d] px-2 py-0.5 rounded-md">
+                                #{chq.invoiceNo}
+                              </span>
 
-                          <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
-                            {formatDisplayDate(inv.date)}
-                          </span>
+                              {chq.chequeNumber && (
+                                <span className="font-mono text-[10px] font-extrabold bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 border border-amber-300 dark:border-amber-800/60 px-1.5 py-0.5 rounded">
+                                  Cheque #{chq.chequeNumber}
+                                </span>
+                              )}
+
+                              <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-1 ${
+                                chq.status === 'PASSED'
+                                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/50'
+                                  : chq.status === 'BOUNCED'
+                                  ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/50'
+                                  : isOverdueOrDueToday
+                                  ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 border-amber-300 dark:border-amber-800/50'
+                                  : 'bg-indigo-100 dark:bg-indigo-950/60 text-indigo-800 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/50'
+                              }`}>
+                                {chq.status === 'PASSED' ? 'Passed' : chq.status === 'BOUNCED' ? 'Bounced' : isOverdueOrDueToday ? 'Due / Ready to Pass' : 'Upcoming Due'}
+                              </span>
+
+                              <span className="text-[10px] font-extrabold text-amber-900 dark:text-amber-300 bg-white/80 dark:bg-[#1a2538] border border-amber-200/80 dark:border-[#26354d] px-1.5 py-0.5 rounded flex items-center gap-1">
+                                <Calendar size={10} /> Due: {formatDisplayDate(chq.chequeDate)}
+                              </span>
+
+                              {isPending && chq.daysLabel && (
+                                <span className={`text-[10px] font-extrabold px-1.5 py-0.5 rounded border ${
+                                  chq.daysLabel.includes('overdue') || chq.daysLabel === 'Due today'
+                                    ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border-rose-300 dark:border-rose-800/60'
+                                    : 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800/50'
+                                }`}>
+                                  {chq.daysLabel}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center gap-2 flex-wrap mt-1">
+                              {chq.contact ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedContact(chq.contact!);
+                                    navigateTo('DETAIL', chq.contact!.id);
+                                  }}
+                                  className="font-extrabold text-xs text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 underline-offset-2 hover:underline text-left"
+                                >
+                                  {chq.contactName}
+                                </button>
+                              ) : (
+                                <span className="font-extrabold text-xs text-slate-900 dark:text-white">{chq.contactName}</span>
+                              )}
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
+                                • Sale Date: {formatDisplayDate(chq.saleDate)}
+                              </span>
+                              {chq.isSplit && (
+                                <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
+                                  • Cash Paid: LKR {chq.cashAmount.toLocaleString()}
+                                </span>
+                              )}
+                            </div>
+
+                            {(chq.itemsSummary || chq.notes) && (
+                              <p className="text-[11px] text-slate-600 dark:text-slate-300 font-medium truncate mt-0.5">
+                                {[chq.itemsSummary, chq.notes].filter(Boolean).join(' • ')}
+                              </p>
+                            )}
+                          </div>
                         </div>
 
-                        <p className={`font-bold text-xs mt-1 truncate ${
-                          isCancelledInv ? 'text-slate-500 dark:text-slate-400 line-through' : 'text-slate-900 dark:text-slate-100'
-                        }`}>
-                          {inv.contactName ? `${inv.contactName} • ` : ''}
-                          {(() => {
-                            const ex = extractCashbookItems(inv.description);
-                            const itemsText = formatCashbookItemsSummary(inv.items && inv.items.length > 0 ? inv.items : ex.items);
-                            return [ex.cleanDesc, itemsText].filter(Boolean).join(' • ') || inv.category;
-                          })()}
-                        </p>
-
-                        {isCancelledInv && (
-                          <div className="mt-1 inline-flex flex-wrap items-center gap-x-2 gap-y-0.5 px-2 py-0.5 rounded-lg bg-rose-100/80 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800/60 text-[10px] text-rose-800 dark:text-rose-200 font-semibold">
-                            <span className="font-extrabold uppercase">Cancel Details:</span>
-                            {cancelMeta.cancelledDate && <span>{formatDisplayDate(cancelMeta.cancelledDate)}</span>}
-                            {cancelMeta.revertedSummary && <span>• {cancelMeta.revertedSummary}</span>}
-                            {cancelMeta.reason && <span>• {cancelMeta.reason}</span>}
+                        <div className="flex items-center gap-2 shrink-0 ml-auto">
+                          <div className="text-right">
+                            <span className={`font-black text-sm sm:text-base tabular-nums block ${
+                              chq.status === 'PASSED'
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : chq.status === 'BOUNCED'
+                                ? 'text-rose-600 dark:text-rose-400 line-through'
+                                : 'text-amber-700 dark:text-amber-400'
+                            }`}>
+                              LKR {chq.chequeAmount.toLocaleString()}
+                            </span>
+                            {chq.isSplit && (
+                              <span className="text-[10px] text-slate-400 font-semibold block">
+                                Bill: LKR {chq.totalAmount.toLocaleString()}
+                              </span>
+                            )}
                           </div>
-                        )}
+
+                          <div className="flex items-center gap-1">
+                            {isPending && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (chq.tx) handleQuickPassCheque(chq.tx);
+                                  else if (chq.entry) handlePassChequeFromCashbook(chq.entry);
+                                }}
+                                className={`px-2.5 py-1.5 text-white rounded-lg text-xs font-bold transition-all shadow-xs active:scale-95 flex items-center gap-1 ${
+                                  isOverdueOrDueToday
+                                    ? 'bg-emerald-600 hover:bg-emerald-700'
+                                    : 'bg-indigo-600 hover:bg-indigo-700'
+                                }`}
+                                title={isOverdueOrDueToday ? 'Mark Cheque as Passed' : 'Pass Cheque Early'}
+                              >
+                                <CheckCircle2 size={13} />
+                                <span>{isOverdueOrDueToday ? 'Pass' : 'Pass Early'}</span>
+                              </button>
+                            )}
+
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (chq.tx) openInvoiceModalForTransaction(chq.tx);
+                                else if (chq.entry) openInvoiceModalForCashbook(chq.entry);
+                              }}
+                              className="px-2 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded-lg text-xs font-bold transition-all active:scale-95 flex items-center gap-1"
+                              title="View / Print / WhatsApp Invoice"
+                            >
+                              <Receipt size={13} />
+                              <span className="hidden sm:inline">Invoice</span>
+                            </button>
+                          </div>
+                        </div>
                       </div>
-                    </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
 
-                    <div className="flex items-center gap-2 shrink-0">
-                      <div className="text-right">
-                        <span className={`font-black text-sm sm:text-base tabular-nums block ${
-                          isCancelledInv
-                            ? 'text-rose-600 dark:text-rose-400 line-through'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                        }`}>
-                          + LKR {inv.amount.toLocaleString()}
-                        </span>
-                        {isCancelledInv && (
-                          <span className="text-[9px] font-extrabold text-rose-600 dark:text-rose-400 uppercase block">
-                            Cancelled
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-center gap-1">
-                        {isPendingChq && (
-                          <button
-                            type="button"
-                            onClick={() => handlePassChequeFromCashbook(inv)}
-                            className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-2xs active:scale-95 flex items-center gap-1"
-                            title="Mark Cheque as Passed"
-                          >
-                            <CheckCircle2 size={12} />
-                            <span className="hidden sm:inline">Pass</span>
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            openInvoiceModalForCashbook(inv);
-                            setInvoiceFormat('POS');
-                          }}
-                          className="px-2 py-1 bg-slate-900 hover:bg-black text-white rounded-lg text-xs font-bold transition-all shadow-2xs active:scale-95 flex items-center gap-1"
-                          title="Print POS (80mm) Thermal Receipt"
-                        >
-                          <Printer size={12} />
-                          <span className="hidden sm:inline">POS</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            openInvoiceModalForCashbook(inv);
-                            setInvoiceFormat('A4');
-                          }}
-                          className="px-2 py-1 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition-all shadow-2xs active:scale-95 flex items-center gap-1"
-                          title="View / Download A4 PDF Invoice"
-                        >
-                          <FileText size={12} />
-                          <span className="hidden sm:inline">A4</span>
-                        </button>
-
-                        <button
-                          type="button"
-                          onClick={() => {
-                            const matchedContact = contacts.find(
-                              c =>
-                                (inv.contactId && c.id === inv.contactId) ||
-                                c.name.toLowerCase() === (inv.contactName || '').toLowerCase()
-                            ) || null;
-                            shareInvoiceViaWhatsAppWithPDF(
-                              {
-                                type: 'CASHBOOK',
-                                item: { ...inv, contactPhone: matchedContact?.phone || '' },
-                                contact: matchedContact
-                              },
-                              'POS'
-                            );
-                          }}
-                          className="px-2 py-1 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-2xs active:scale-95 flex items-center gap-1"
-                          title="Auto-generate PDF & Share on WhatsApp"
-                        >
-                          <Share2 size={12} />
-                          <span className="hidden sm:inline">WhatsApp</span>
-                        </button>
-
-                        {!isCancelledInv && (
-                          <button
-                            type="button"
-                            onClick={() => handleOpenCancelSaleEntryModal(inv)}
-                            className="px-2 py-1 bg-rose-50 hover:bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:hover:bg-rose-900/60 dark:text-rose-300 border border-rose-200 dark:border-rose-800/50 rounded-lg text-xs font-bold transition-all active:scale-95 flex items-center gap-1"
-                            title="Cancel Sale & Revert Stock"
-                          >
-                            <RotateCcw size={12} />
-                            <span className="hidden sm:inline">Cancel</span>
-                          </button>
-                        )}
-
-                        {userCanDelete && (
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteCashbookEntry(inv.id)}
-                            className="p-1 text-slate-400 hover:text-red-600 rounded-lg transition-colors"
-                            title="Delete Invoice"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        )}
-                      </div>
-                    </div>
+          {/* SECTION 2: CREDIT PAYMENTS (UNPAID CREDIT INVOICES + CREDIT PAYMENTS RECEIVED) */}
+          {(invSectionTab === 'ALL' || invSectionTab === 'CREDIT_PAYMENTS') && (
+            <div className="space-y-4 pt-1">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-2">
+                  <div className="w-8 h-8 rounded-xl bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 flex items-center justify-center">
+                    <Wallet size={16} />
                   </div>
-                );
-              })}
+                  <div>
+                    <h2 className="text-sm font-black text-slate-900 dark:text-white">
+                      Credit Payments &amp; Pending Credit Due
+                    </h2>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                      View unpaid credit invoices awaiting collection and credit settlement payments received.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {[
+                    { id: 'ALL', label: 'All Credit' },
+                    { id: 'UNPAID_DUE', label: `Pending Due (${unpaidCreditInvoices.length})` },
+                    { id: 'PAYMENTS', label: `Payments Received (${creditPaymentsList.length})` },
+                  ].map(cf => (
+                    <button
+                      key={cf.id}
+                      type="button"
+                      onClick={() => setInvCreditFilter(cf.id as any)}
+                      className={`py-1 px-2.5 rounded-lg text-[11px] font-bold border transition-all ${
+                        invCreditFilter === cf.id
+                          ? 'bg-emerald-600 text-white border-emerald-600 shadow-2xs'
+                          : 'bg-white dark:bg-[#131b2a] text-slate-600 dark:text-slate-300 border-slate-200 dark:border-[#1e2a3c] hover:bg-slate-50'
+                      }`}
+                    >
+                      {cf.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Unpaid / Partially Paid Credit Invoices */}
+              {(invCreditFilter === 'ALL' || invCreditFilter === 'UNPAID_DUE') && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-extrabold uppercase tracking-wider text-rose-600 dark:text-rose-400 flex items-center gap-1.5">
+                      <AlertCircle size={13} />
+                      <span>Unpaid / Partial Credit Invoices ({filteredUnpaidCreditInvoices.length})</span>
+                    </h3>
+                    {filteredUnpaidCreditInvoices.length > 0 && (
+                      <span className="text-xs font-black text-rose-600 dark:text-rose-400 tabular-nums">
+                        Total Due: LKR {filteredUnpaidCreditInvoices.reduce((s, i) => s + i.currentDue, 0).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+
+                  {filteredUnpaidCreditInvoices.length === 0 ? (
+                    <div className="bg-white dark:bg-[#131b2a] rounded-2xl p-5 border border-slate-200/80 dark:border-[#1e2a3c] text-center text-xs font-semibold text-slate-500 dark:text-slate-400">
+                      No unpaid credit invoices for the selected filters
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {filteredUnpaidCreditInvoices.map(item => (
+                        <div
+                          key={item.tx.id}
+                          className="p-3.5 rounded-2xl border bg-white dark:bg-[#131b2a] border-rose-200/80 dark:border-[#1e2a3c] hover:border-rose-400 flex items-center justify-between gap-3 shadow-xs transition-all flex-wrap sm:flex-nowrap"
+                        >
+                          <div className="flex items-center gap-3 overflow-hidden min-w-0 flex-1">
+                            <div className="w-10 h-10 rounded-2xl bg-rose-100 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                              <Clock size={18} />
+                            </div>
+                            <div className="overflow-hidden min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="font-mono text-[10px] font-extrabold bg-slate-100 dark:bg-[#1a2538] text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-[#26354d] px-2 py-0.5 rounded-md">
+                                  #{item.invoiceNo}
+                                </span>
+                                <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800/50">
+                                  {item.paidAmount > 0 ? 'Partial Paid' : 'Unpaid Credit'}
+                                </span>
+                                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">
+                                  {formatDisplayDate(item.date)}
+                                </span>
+                                {item.pendingChequeAmount > 0 && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border-amber-200 dark:border-amber-800/50">
+                                    Cheque Hold: LKR {item.pendingChequeAmount.toLocaleString()}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-2 flex-wrap mt-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSelectedContact(item.contact);
+                                    navigateTo('DETAIL', item.contact.id);
+                                  }}
+                                  className="font-extrabold text-xs text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 hover:underline text-left"
+                                >
+                                  {item.contact.name}
+                                </button>
+                                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">
+                                  • Bill: LKR {item.billAmount.toLocaleString()}
+                                  {item.paidAmount > 0 ? ` • Paid: LKR ${item.paidAmount.toLocaleString()}` : ''}
+                                </span>
+                              </div>
+
+                              {(item.itemsSummary || item.notes) && (
+                                <p className="text-[11px] text-slate-600 dark:text-slate-300 font-medium truncate mt-0.5">
+                                  {[item.itemsSummary, item.notes].filter(Boolean).join(' • ')}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0 ml-auto">
+                            <div className="text-right">
+                              <span className="text-[10px] font-bold uppercase text-slate-400 block">Due</span>
+                              <span className="font-black text-sm sm:text-base text-rose-600 dark:text-rose-400 tabular-nums">
+                                LKR {item.currentDue.toLocaleString()}
+                              </span>
+                            </div>
+
+                            <div className="flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSelectedContact(item.contact);
+                                  setEditingTransaction(null);
+                                  setTransType('PAYMENT');
+                                  setTransAmount(String(item.currentDue));
+                                  setTransDate(new Date().toISOString().slice(0, 10));
+                                  setTransPaymentMethod('Cash');
+                                  setTransChequeStatus('PENDING');
+                                  setTransChequeNumber('');
+                                  setTransChequeDate(new Date().toISOString().slice(0, 10));
+                                  setTransLinkedInvoiceNo(item.invoiceNo);
+                                  setTransDesc(`Payment for Invoice #${item.invoiceNo}`);
+                                  setTransAttachmentUrl(null);
+                                  setTransAttachmentDocType('Cheque');
+                                  setTransItems([]);
+                                  navigateTo('TRANSACTION_FORM', item.contact.id);
+                                }}
+                                className="px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-xs active:scale-95 flex items-center gap-1"
+                                title="Record Payment for this Credit Invoice"
+                              >
+                                <Plus size={13} />
+                                <span>Pay</span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => openInvoiceModalForTransaction(item.tx)}
+                                className="px-2 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded-lg text-xs font-bold transition-all active:scale-95 flex items-center gap-1"
+                                title="View / Print / WhatsApp Invoice"
+                              >
+                                <Receipt size={13} />
+                                <span className="hidden sm:inline">Invoice</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Credit Payments Received */}
+              {(invCreditFilter === 'ALL' || invCreditFilter === 'PAYMENTS') && (
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-xs font-extrabold uppercase tracking-wider text-emerald-600 dark:text-emerald-400 flex items-center gap-1.5">
+                      <Banknote size={13} />
+                      <span>Credit Payments Received ({filteredCreditPayments.length})</span>
+                    </h3>
+                    {filteredCreditPayments.length > 0 && (
+                      <span className="text-xs font-black text-emerald-600 dark:text-emerald-400 tabular-nums">
+                        Cleared: + LKR {filteredCreditPayments.filter(p => !p.isBouncedCheque).reduce((s, p) => s + p.clearedAmount, 0).toLocaleString()}
+                      </span>
+                    )}
+                  </div>
+
+                  {filteredCreditPayments.length === 0 ? (
+                    <div className="bg-white dark:bg-[#131b2a] rounded-2xl p-5 border border-slate-200/80 dark:border-[#1e2a3c] text-center text-xs font-semibold text-slate-500 dark:text-slate-400">
+                      No credit payments recorded for the selected filters
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {filteredCreditPayments.map(pay => (
+                        <div
+                          key={pay.id}
+                          className="p-3.5 rounded-2xl border bg-white dark:bg-[#131b2a] border-slate-200/90 dark:border-[#1e2a3c] hover:border-emerald-400 flex items-center justify-between gap-3 shadow-xs transition-all flex-wrap sm:flex-nowrap"
+                        >
+                          <div className="flex items-center gap-3 overflow-hidden min-w-0 flex-1">
+                            <div className={`w-10 h-10 rounded-2xl flex items-center justify-center shrink-0 ${
+                              pay.isPendingCheque
+                                ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+                                : pay.isBouncedCheque
+                                ? 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                : 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400'
+                            }`}>
+                              <ArrowUpRight size={18} className="stroke-[2.5]" />
+                            </div>
+
+                            <div className="overflow-hidden min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {pay.linkedInvoiceNo && (
+                                  <span className="font-mono text-[10px] font-extrabold bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 px-2 py-0.5 rounded-md">
+                                    #{pay.linkedInvoiceNo}
+                                  </span>
+                                )}
+                                <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded border inline-flex items-center gap-1 ${
+                                  pay.paymentMethod === 'Bank Transfer'
+                                    ? 'bg-blue-50 text-blue-700 border-blue-200'
+                                    : pay.paymentMethod === 'Card'
+                                    ? 'bg-purple-50 text-purple-700 border-purple-200'
+                                    : pay.paymentMethod === 'Cheque'
+                                    ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                    : pay.paymentMethod === 'Cash + Cheque'
+                                    ? 'bg-indigo-50 text-indigo-800 border-indigo-300'
+                                    : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800/50'
+                                }`}>
+                                  {pay.paymentMethod}
+                                </span>
+                                {pay.isPendingCheque && (
+                                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded border bg-amber-50 text-amber-800 border-amber-200">
+                                    Cheque Pending{pay.chequeDate ? ` • Due: ${formatDisplayDate(pay.chequeDate)}` : ''}
+                                  </span>
+                                )}
+                                <span className="text-[10px] text-slate-500 dark:text-slate-400 font-semibold">
+                                  {formatDisplayDate(pay.date)}
+                                </span>
+                              </div>
+
+                              <div className="flex items-center gap-2 flex-wrap mt-1">
+                                {pay.contact ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSelectedContact(pay.contact!);
+                                      navigateTo('DETAIL', pay.contact!.id);
+                                    }}
+                                    className="font-extrabold text-xs text-slate-900 dark:text-white hover:text-blue-600 dark:hover:text-blue-400 hover:underline text-left"
+                                  >
+                                    {pay.contactName}
+                                  </button>
+                                ) : (
+                                  <span className="font-extrabold text-xs text-slate-900 dark:text-white">{pay.contactName}</span>
+                                )}
+                                {pay.chequeNumber && (
+                                  <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
+                                    • #{pay.chequeNumber}
+                                  </span>
+                                )}
+                              </div>
+
+                              {pay.notes && (
+                                <p className="text-[11px] text-slate-600 dark:text-slate-300 font-medium truncate mt-0.5">
+                                  {pay.notes}
+                                </p>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 shrink-0 ml-auto">
+                            <span className={`font-black text-sm sm:text-base tabular-nums ${
+                              pay.isPendingCheque
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : pay.isBouncedCheque
+                                ? 'text-rose-600 line-through'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}>
+                              {pay.isPendingCheque ? '⏳ ' : '+ '}LKR {pay.amount.toLocaleString()}
+                            </span>
+
+                            <div className="flex items-center gap-1">
+                              {pay.isPendingCheque && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (pay.tx) handleQuickPassCheque(pay.tx);
+                                    else if (pay.entry) handlePassChequeFromCashbook(pay.entry);
+                                  }}
+                                  className="px-2 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold transition-all shadow-xs active:scale-95 flex items-center gap-1"
+                                  title="Mark Cheque as Passed"
+                                >
+                                  <CheckCircle2 size={12} />
+                                  <span>Pass</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  if (pay.tx) openInvoiceModalForTransaction(pay.tx);
+                                  else if (pay.entry) openInvoiceModalForCashbook(pay.entry);
+                                }}
+                                className="px-2 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded-lg text-xs font-bold transition-all active:scale-95 flex items-center gap-1"
+                                title="View / Print / WhatsApp Receipt"
+                              >
+                                <Receipt size={13} />
+                                <span className="hidden sm:inline">Invoice</span>
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
           )}
         </div>

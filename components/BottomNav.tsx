@@ -26,7 +26,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({ currentView, onNavigate, a
   const isInvoice = currentView === 'INVOICE';
 
   return (
-    <div className="fixed bottom-0 left-0 right-0 bg-white dark:bg-[#0b101d] border-t border-slate-200 dark:border-[#1e2a3c] py-2 px-8 flex justify-around items-center z-40 pb-safe shadow-[0_-1px_10px_rgba(0,0,0,0.05)] dark:shadow-none">
+    <div className="fixed bottom-0 left-0 right-0 bg-white dark:bg-[#0b101d] border-t border-slate-200 dark:border-[#1e2a3c] py-2 px-4 sm:px-8 flex justify-around items-center z-40 pb-safe shadow-[0_-1px_10px_rgba(0,0,0,0.05)] dark:shadow-none">
       <button 
         onClick={() => onNavigate('DASHBOARD')}
         className={`flex flex-col items-center gap-1 transition-colors ${isDashboard ? `${activeColorClass} dark:text-blue-400 font-bold` : 'text-slate-400 dark:text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'}`}
@@ -48,7 +48,7 @@ export const BottomNav: React.FC<BottomNavProps> = ({ currentView, onNavigate, a
         className={`flex flex-col items-center gap-1 transition-colors ${isInvoice ? `${activeColorClass} dark:text-blue-400 font-bold` : 'text-slate-400 dark:text-slate-400 hover:text-slate-600 dark:hover:text-slate-200'}`}
       >
         <Receipt size={20} />
-        <span className="text-[10px] font-medium">Sales Details</span>
+        <span className="text-[10px] font-medium leading-tight text-center">Cheques &amp; Credit Payments</span>
       </button>
     </div>
   );
