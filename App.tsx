@@ -5132,11 +5132,21 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
         // Auto-link any customer or service sales payments if missing in Sales Daybook
         const existingCbIds = new Set(mappedCb.map(c => c.id));
+        const existingCbInvKeys = new Set(
+          mappedCb
+            .map(c => {
+              const inv = extractLinkedInvoiceNo(c);
+              return inv ? `${inv}::${c.contactId || ''}` : '';
+            })
+            .filter(Boolean)
+        );
         const allContactsMap = new Map(mappedContacts.map(c => [c.id, c]));
         const missingCbEntries: CashbookEntry[] = [];
 
         for (const tx of mappedTx) {
-          if (!allContactsMap.has(tx.contactId) || existingCbIds.has(tx.id) || !tx.amount || tx.amount <= 0) continue;
+          if (!allContactsMap.has(tx.contactId) || existingCbIds.has(tx.id) || isCancelledTransaction(tx) || !tx.amount || tx.amount <= 0) continue;
+          const txLinkedInv = extractLinkedInvoiceNo(tx);
+          if (txLinkedInv && existingCbInvKeys.has(`${txLinkedInv}::${tx.contactId}`)) continue;
           const contact = allContactsMap.get(tx.contactId)!;
           const parsed = parsePaymentMethod(tx.description, tx.paymentMethod, tx.chequeStatus, tx.chequeDate);
           const method = (tx.paymentMethod || parsed.method || 'Cash') as PaymentMethod;
@@ -6100,10 +6110,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         }
       }
 
-      // When cheque is marked as passed, update date to the cheque date
-      const effectiveTxDate = (!transIsUnpaidCredit && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque') && transChequeStatus === 'PASSED' && transChequeDate)
-        ? transChequeDate
-        : transDate;
+      // Preserve the original sale/transaction date even when cheque is passed (cheque due date stays in cheque metadata)
+      const effectiveTxDate = transDate;
 
       const cleanFormattedDesc = stripCashbookItems(stripAttachmentToken(formattedDesc));
       const rawActiveAttachment = (!transIsUnpaidCredit && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque')) ? transAttachmentUrl : null;
@@ -6333,12 +6341,13 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     finally { setIsSubmitting(false); }
   };
 
-  const handleQuickPassCheque = async (tx: Transaction) => {
+  const handleQuickPassCheque = async (tx: Transaction, existingCashbookEntryId?: string) => {
     const contact = contacts.find(c => c.id === tx.contactId);
     const parsed = parsePaymentMethod(tx.description, tx.paymentMethod, tx.chequeStatus, tx.chequeDate);
     const effectiveChequeDate = parsed.chequeDate || tx.chequeDate || new Date().toISOString().slice(0, 10);
-    const sectionName = contact?.type === 'RENT' ? 'Rent Ledger' : 'Sales';
+    const originalTxDate = tx.date || new Date().toISOString().slice(0, 10);
     const isSplit = tx.paymentMethod === 'Cash + Cheque' || parsed.method === 'Cash + Cheque';
+    const linkedInvNo = extractLinkedInvoiceNo(tx);
 
     let updatedDesc = tx.description || '';
     if (updatedDesc.includes('[PENDING]')) {
@@ -6355,24 +6364,27 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
     const updatedTx: Transaction = {
       ...tx,
-      date: effectiveChequeDate,
+      date: originalTxDate,
       chequeDate: effectiveChequeDate,
       paymentMethod: isSplit ? 'Cash + Cheque' : 'Cheque',
       chequeStatus: 'PASSED',
       description: updatedDesc
     };
 
-    setTransactions(prev => prev.map(t => t.id === tx.id ? updatedTx : t));
-    try {
-      const currentTx = JSON.parse(localStorage.getItem('st_cached_transactions') || '[]');
-      const nextTx = currentTx.map((t: any) => t.id === tx.id ? updatedTx : t);
-      localStorage.setItem('st_cached_transactions', JSON.stringify(nextTx));
-    } catch {}
+    setTransactions(prev => {
+      const nextTxList = prev.map(t => t.id === tx.id ? updatedTx : t);
+      try {
+        const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
+        localStorage.setItem(txKey, JSON.stringify(nextTxList));
+        localStorage.setItem('st_cached_transactions', JSON.stringify(nextTxList));
+      } catch {}
+      return nextTxList;
+    });
 
-    // Update transactions table in Supabase with the passed cheque date
+    // Update transactions table in Supabase while preserving original sale/transaction date
     try {
       let tq = supabase.from('transactions').update({
-        date: effectiveChequeDate,
+        date: originalTxDate,
         description: updatedDesc
       }).eq('id', tx.id);
       if (authUser?.id) tq = tq.eq('user_id', authUser.id);
@@ -6381,34 +6393,48 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       console.warn('Supabase update cheque status error:', e);
     }
 
-    // Update or insert linked Cashbook entry with the passed cheque date in Expenses or Sales
+    // Update linked Cashbook entry in place (never change sale date or create duplicate invoice entry)
+    const matchedExistingCb =
+      (existingCashbookEntryId ? cashbookEntries.find(e => e.id === existingCashbookEntryId) : undefined) ||
+      cashbookEntries.find(e => e.id === tx.id) ||
+      (linkedInvNo
+        ? cashbookEntries.find(
+            e =>
+              isPendingCashbookEntry(e) &&
+              extractLinkedInvoiceNo(e) === linkedInvNo &&
+              (!e.contactId || e.contactId === tx.contactId)
+          )
+        : undefined);
+    const targetCashbookId = matchedExistingCb?.id || tx.id;
+    const preservedCbDate = matchedExistingCb?.date || originalTxDate;
     const cleanPassDesc = stripCashbookItems(stripAttachmentToken(updatedDesc));
     const passItems = parsed.items && parsed.items.length > 0 ? parsed.items : undefined;
     const isItemCredit = contact?.type === 'CUSTOMER' && tx.type === 'CREDIT' && Boolean(passItems && passItems.length > 0);
     if (contact) {
       await recordOrUpdateLinkedCashbookEntry({
-        txId: tx.id,
+        txId: targetCashbookId,
         contactId: tx.contactId,
         contactName: contact.name,
         contactType: contact.type,
         txType: tx.type,
         phoneModel: contact.phoneModel,
         amount: tx.amount,
-        date: effectiveChequeDate,
+        date: preservedCbDate,
         paymentMethod: isSplit ? 'Cash + Cheque' : 'Cheque',
         descriptionNote: cleanPassDesc,
         isAdvance: cleanPassDesc.toLowerCase().includes('advance'),
-        categoryOverride: isItemCredit ? (passItems?.[0]?.category || '') : undefined,
+        categoryOverride: isItemCredit ? (matchedExistingCb?.category || passItems?.[0]?.category || '') : undefined,
         items: passItems,
-        isItemCreditSale: isItemCredit
+        isItemCreditSale: isItemCredit,
+        linkedInvoiceNo: linkedInvNo || matchedExistingCb?.referenceNo || undefined
       });
     } else {
       setCashbookEntries(prev => {
         const next = prev.map(e => {
-          if (e.id === tx.id) {
+          if (e.id === targetCashbookId) {
             return {
               ...e,
-              date: effectiveChequeDate,
+              date: e.date || preservedCbDate,
               description: e.description?.replace(/\[PENDING\]/gi, '[PASSED]') || cleanPassDesc
             };
           }
@@ -6423,9 +6449,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       });
       try {
         let cbq = supabase.from('cashbook_entries').update({
-          date: effectiveChequeDate,
+          date: preservedCbDate,
           description: cleanPassDesc
-        }).eq('id', tx.id);
+        }).eq('id', targetCashbookId);
         if (authUser?.id) cbq = cbq.eq('user_id', authUser.id);
         await cbq;
       } catch (e) {
@@ -6433,21 +6459,33 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       }
     }
 
-    showProfileToast(`Cheque PASSED! ${sectionName} section date updated to ${formatDisplayDate(effectiveChequeDate)}.`);
+    showProfileToast(`Cheque PASSED! Marked cleared (original date ${formatDisplayDate(originalTxDate)} kept).`);
   };
 
   const handlePassChequeFromCashbook = async (entry: CashbookEntry) => {
-    const matchingTx = transactions.find(t => t.id === entry.id) ||
-      transactions.find(t => isPendingCheque(t) && (t.amount === entry.amount || getTransactionChequeAmount(t) === entry.amount));
+    const entryInvNo = extractLinkedInvoiceNo(entry);
+    const matchingTx =
+      transactions.find(t => t.id === entry.id) ||
+      (entryInvNo
+        ? transactions.find(
+            t =>
+              isPendingCheque(t) &&
+              extractLinkedInvoiceNo(t) === entryInvNo &&
+              (!entry.contactId || t.contactId === entry.contactId)
+          )
+        : undefined);
     if (matchingTx) {
-      await handleQuickPassCheque(matchingTx);
+      await handleQuickPassCheque(matchingTx, entry.id);
     } else {
-      const dueDateMatch = entry.description?.match(/(?:Due|Date):\s*(\d{4}-\d{2}-\d{2})/);
-      const passedDate = dueDateMatch ? dueDateMatch[1] : new Date().toISOString().slice(0, 10);
-      const updatedDesc = entry.description?.replace(/\[PENDING\]/gi, '[PASSED]') || (entry.description + ' [PASSED]');
+      const preservedDate = entry.date || new Date().toISOString().slice(0, 10);
+      const updatedDesc = entry.description?.includes('[PENDING]')
+        ? entry.description.replace(/\[PENDING\]/gi, '[PASSED]')
+        : entry.description?.includes('[PASSED]')
+        ? entry.description
+        : `${entry.description || 'Cheque'} [PASSED]`;
 
       setCashbookEntries(prev => {
-        const next = prev.map(e => e.id === entry.id ? { ...e, date: passedDate, description: updatedDesc } : e);
+        const next = prev.map(e => e.id === entry.id ? { ...e, date: preservedDate, description: updatedDesc } : e);
         try {
           const cacheKey = authUser?.id ? `st_cashbook_entries_${authUser.id}` : 'st_cashbook_entries';
           localStorage.setItem(cacheKey, JSON.stringify(next));
@@ -6458,7 +6496,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
       try {
         let q = supabase.from('cashbook_entries').update({
-          date: passedDate,
+          date: preservedDate,
           description: updatedDesc
         }).eq('id', entry.id);
         if (authUser?.id) q = q.eq('user_id', authUser.id);
@@ -6466,7 +6504,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       } catch (e) {
         console.warn('Supabase cashbook update error:', e);
       }
-      showProfileToast(`Cheque passed! Date updated to ${formatDisplayDate(passedDate)}.`);
+      showProfileToast(`Cheque passed! Marked cleared (original date ${formatDisplayDate(preservedDate)} kept).`);
     }
   };
 
@@ -8136,7 +8174,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                     Cheque Maturity Date Passed / Due ({dueOrPassedCheques.length})
                   </h4>
                   <p className="text-[10px] text-slate-500 font-medium">
-                    Maturity date arrived. Pass cheque to clear and update {selectedContact.type === 'RENT' ? 'Shop Rent' : 'Sales'} date.
+                    Maturity date arrived. Pass cheque to mark as cleared and update balance.
                   </p>
                 </div>
               </div>
@@ -8185,7 +8223,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                         </span>
                       </div>
                       <p className="text-[10px] text-slate-500 mt-0.5">
-                        Will clear & set {targetSection} date to <strong className="text-slate-700">{formatDisplayDate(chqDate)}</strong>
+                        Will mark cheque as cleared in {targetSection} (keeps original sale date)
                       </p>
                     </div>
                     <button
@@ -8256,7 +8294,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                         )}
                       </div>
                       <p className="text-[10px] text-slate-500 mt-0.5">
-                        Post-dated cheque • Will clear into {targetSection} on <strong className="text-slate-700">{formatDisplayDate(chqDate)}</strong>
+                        Post-dated cheque • Due on <strong className="text-slate-700">{formatDisplayDate(chqDate)}</strong> (keeps original sale date when cleared)
                       </p>
                     </div>
                     <button
@@ -12977,9 +13015,9 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         localStorage.setItem('st_cashbook_entries', JSON.stringify(updatedCashbook));
       } catch {}
 
-      // 2. Link to Customer Credit Book if customer matched
+      // 2. Link to Customer Credit Book if customer matched (use the same ID so Cashbook & Ledger stay 1:1)
       if (matchedContact && instInvLinkToLedger) {
-        const txId = generateUUID();
+        const txId = newEntryId;
         const txPayload = {
           user_id: authUser?.id,
           contact_id: matchedContact.id,
@@ -13017,7 +13055,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         const updatedTxList = [newTx, ...transactions];
         setTransactions(updatedTxList);
         try {
-          const txKey = authUser?.id ? `st_transactions_${authUser.id}` : 'st_cached_transactions';
+          const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
           localStorage.setItem(txKey, JSON.stringify(updatedTxList));
           localStorage.setItem('st_cached_transactions', JSON.stringify(updatedTxList));
         } catch {}
@@ -13231,9 +13269,18 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
       }
     });
 
-    // 2. Pending cheques from cashbookEntries
+    // 2. Pending cheques from cashbookEntries (also deduplicate by linked invoice # + contactId)
     cashbookEntries.forEach(e => {
-      if ((e.type as string) !== 'EXPENSE' && isPendingCashbookEntry(e) && !duePendingCheques.some(item => item.id === e.id) && !upcomingPendingCheques.some(item => item.id === e.id)) {
+      if ((e.type as string) === 'EXPENSE' || !isPendingCashbookEntry(e)) return;
+      const eInvNo = extractLinkedInvoiceNo(e);
+      const alreadyCollected = [...duePendingCheques, ...upcomingPendingCheques].some(item => {
+        if (item.id === e.id) return true;
+        if (item.tx && eInvNo && extractLinkedInvoiceNo(item.tx) === eInvNo && (!e.contactId || item.tx.contactId === e.contactId)) {
+          return true;
+        }
+        return false;
+      });
+      if (!alreadyCollected) {
         const match = e.description?.match(/(?:Due|Date):\s*(\d{4}-\d{2}-\d{2})/);
         const chqDate = match ? match[1] : e.date;
         const item = {
@@ -13494,7 +13541,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                           Cheque Maturity Date Passed / Due ({duePendingCheques.length})
                         </h3>
                         <p className="text-[11px] text-slate-600 dark:text-slate-300 font-medium">
-                          Post-dated customer cheques have reached maturity date. Clear them to update Sales.
+                          Post-dated customer cheques have reached maturity date. Pass them to mark as cleared.
                         </p>
                       </div>
                     </div>
@@ -13536,7 +13583,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                             Customer: {item.contactName}
                           </p>
                           <p className="text-[10px] text-amber-800 dark:text-amber-300 font-bold mt-0.5 flex items-center gap-1">
-                            <Clock size={10} /> Cheque Date: {formatDisplayDate(item.chequeDate)} &rarr; will update Sales
+                            <Clock size={10} /> Cheque Date: {formatDisplayDate(item.chequeDate)} &rarr; ready to mark cleared
                           </p>
                         </div>
                         <button
@@ -16357,10 +16404,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         sellDescParts.push(`[ATT:${transAttachmentDocType}|${cloudSellAttachmentUrl}]`);
       }
       const dbDescription = sellDescParts.join(' • ');
-      const effectiveTxDate =
-        (isChequeMethod || isSplitMethod) && sellChequeStatus === 'PASSED' && sellChequeDate
-          ? sellChequeDate
-          : sellDate;
+      const effectiveTxDate = sellDate;
 
       const txPayload = {
         id: txId,
