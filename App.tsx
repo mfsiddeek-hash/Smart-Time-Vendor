@@ -375,6 +375,7 @@ export default function App() {
   const [itemFormCost, setItemFormCost] = useState('');
   const [itemFormWholesalePrice, setItemFormWholesalePrice] = useState('');
   const [itemFormRetailPrice, setItemFormRetailPrice] = useState('');
+  const [itemFormError, setItemFormError] = useState('');
 
   const LOW_STOCK_THRESHOLD = 12;
 
@@ -1417,15 +1418,33 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       setItemFormWholesalePrice('');
       setItemFormRetailPrice('');
     }
+    setItemFormError('');
     setIsDaybookItemModalOpen(true);
   };
 
   const handleSaveDaybookItem = async () => {
+    setItemFormError('');
     const cleanName = itemFormName.trim();
     const cleanSku = itemFormSku.trim();
     if (!cleanName && !cleanSku) {
-      alert('Please enter an Item Name or SKU.');
+      setItemFormError('Please enter an Item Name or SKU.');
+      showProfileToast('Please enter an Item Name or SKU.', 'error');
       return;
+    }
+
+    const currentStock = daybookItemsRef.current;
+    if (cleanSku) {
+      const duplicateSkuItem = currentStock.find(
+        it =>
+          (!editingDaybookItem || it.id !== editingDaybookItem.id) &&
+          (it.sku || '').trim().toLowerCase() === cleanSku.toLowerCase()
+      );
+      if (duplicateSkuItem) {
+        const msg = `SKU "${cleanSku}" is already used by "${duplicateSkuItem.item}". Please use a unique SKU.`;
+        setItemFormError(msg);
+        showProfileToast(msg, 'error');
+        return;
+      }
     }
     const cleanCategory = (itemFormCustomCategory.trim() || itemFormCategory.trim());
     const qtyVal = parseFloat(itemFormQty) || 0;
@@ -1441,7 +1460,6 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       }
     }
 
-    const currentStock = daybookItemsRef.current;
     let nextItems: DaybookStockItem[];
     if (editingDaybookItem) {
       nextItems = currentStock.map(it =>
@@ -15993,6 +16011,37 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
     const wholesaleMarginPct = wholesaleNum > 0 ? ((wholesaleProfit / wholesaleNum) * 100) : 0;
     const retailMarginPct = retailNum > 0 ? ((retailProfit / retailNum) * 100) : 0;
     const activeCatText = itemFormCustomCategory || itemFormCategory;
+    const trimmedSku = itemFormSku.trim();
+    const duplicateSkuItem = trimmedSku
+      ? daybookItems.find(
+          it =>
+            (!editingDaybookItem || it.id !== editingDaybookItem.id) &&
+            (it.sku || '').trim().toLowerCase() === trimmedSku.toLowerCase()
+        )
+      : undefined;
+
+    const generateUniqueAutoSku = () => {
+      const existingSkus = new Set(
+        daybookItems
+          .filter(it => !editingDaybookItem || it.id !== editingDaybookItem.id)
+          .map(it => (it.sku || '').trim().toLowerCase())
+          .filter(Boolean)
+      );
+      let candidate = '';
+      for (let attempt = 0; attempt < 50; attempt++) {
+        const num = Math.floor(1000 + Math.random() * 9000);
+        const test = `SKU-${num}`;
+        if (!existingSkus.has(test.toLowerCase())) {
+          candidate = test;
+          break;
+        }
+      }
+      if (!candidate) {
+        candidate = `SKU-${Date.now().toString().slice(-6)}`;
+      }
+      setItemFormSku(candidate);
+      setItemFormError('');
+    };
 
     const handleAddMyCategory = async () => {
       const clean = activeCatText.trim();
@@ -16038,7 +16087,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                 type="text"
                 autoFocus
                 value={itemFormName}
-                onChange={e => setItemFormName(e.target.value)}
+                onChange={e => { setItemFormName(e.target.value); if (itemFormError) setItemFormError(''); }}
                 placeholder="e.g. Samsung A12 OLED Display"
                 className="w-full bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-[#26354d] rounded-xl px-3 py-2.5 text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500 focus:bg-white dark:focus:bg-[#131b2a]"
               />
@@ -16137,7 +16186,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                   <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">SKU</label>
                   <button
                     type="button"
-                    onClick={() => setItemFormSku(`SKU-${Math.floor(1000 + Math.random() * 9000)}`)}
+                    onClick={generateUniqueAutoSku}
                     className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
                   >
                     Auto
@@ -16146,10 +16195,19 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                 <input
                   type="text"
                   value={itemFormSku}
-                  onChange={e => setItemFormSku(e.target.value)}
+                  onChange={e => { setItemFormSku(e.target.value); if (itemFormError) setItemFormError(''); }}
                   placeholder="e.g. SKU-1024"
-                  className="w-full bg-slate-50 dark:bg-[#1a2538] border border-slate-200 dark:border-[#26354d] rounded-xl px-3 py-2.5 text-xs font-mono font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500 focus:bg-white dark:focus:bg-[#131b2a]"
+                  className={`w-full bg-slate-50 dark:bg-[#1a2538] border rounded-xl px-3 py-2.5 text-xs font-mono font-bold text-slate-800 dark:text-white outline-none focus:bg-white dark:focus:bg-[#131b2a] ${
+                    duplicateSkuItem
+                      ? 'border-rose-500 focus:border-rose-500'
+                      : 'border-slate-200 dark:border-[#26354d] focus:border-indigo-500'
+                  }`}
                 />
+                {duplicateSkuItem && (
+                  <p className="text-[10px] font-bold text-rose-600 dark:text-rose-400">
+                    Duplicate SKU: already used by &ldquo;{duplicateSkuItem.item}&rdquo;
+                  </p>
+                )}
               </div>
 
               <div className="space-y-1">
@@ -16235,6 +16293,12 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                 )}
               </div>
             )}
+            {(itemFormError || duplicateSkuItem) && (
+              <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-xs font-bold flex items-center gap-2">
+                <AlertCircle size={14} className="shrink-0" />
+                <span>{duplicateSkuItem ? `SKU "${trimmedSku}" already exists on "${duplicateSkuItem.item}". Duplicate SKU numbers are not allowed.` : itemFormError}</span>
+              </div>
+            )}
           </div>
 
           <div className="p-4 bg-slate-50 dark:bg-[#0e1626] border-t border-slate-200 dark:border-[#1e2a3c] flex gap-2.5">
@@ -16247,8 +16311,9 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
             </button>
             <button
               type="button"
+              disabled={Boolean(duplicateSkuItem)}
               onClick={handleSaveDaybookItem}
-              className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl shadow-md flex items-center justify-center gap-1.5 active:scale-95 transition-all"
+              className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-bold text-xs rounded-xl shadow-md flex items-center justify-center gap-1.5 active:scale-95 transition-all"
             >
               <Check size={15} />
               <span>{editingDaybookItem ? 'Update Item' : 'Save Item'}</span>
