@@ -4716,7 +4716,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
                 <div className="py-3 bg-slate-50 rounded-lg px-3 my-2 border border-slate-200 flex justify-between items-center">
                   <span className="font-black text-xs uppercase text-slate-700">BALANCE DUE:</span>
-                  <span className="font-black text-base text-red-700">LKR {Math.abs(balanceDue).toLocaleString()}</span>
+                  <span className={`font-black text-base ${balanceDue > 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                    LKR {Math.max(0, balanceDue).toLocaleString()}
+                  </span>
                 </div>
 
                 <div className="pt-2 text-center text-[10px] text-slate-400 space-y-1 font-sans">
@@ -4879,7 +4881,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                       </div>
                       <div className="border-t border-slate-200 pt-1.5 flex justify-between items-center">
                         <span className="font-black text-slate-800">BALANCE DUE:</span>
-                        <span className="font-black text-sm text-red-600">LKR {Math.abs(balanceDue).toLocaleString()}</span>
+                        <span className={`font-black text-sm ${balanceDue > 0 ? 'text-red-600' : 'text-emerald-700'}`}>
+                          LKR {Math.max(0, balanceDue).toLocaleString()}
+                        </span>
                       </div>
                     </div>
                   </div>
@@ -7552,8 +7556,13 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                         <div className="text-right shrink-0">
                           <p className="text-[9px] text-slate-400 dark:text-slate-500 font-bold uppercase tracking-wider mb-0.5">Balance Due</p>
                           <p className={`font-black text-lg ${balanceDue > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
-                            LKR {Math.abs(balanceDue).toLocaleString()}
+                            LKR {Math.max(0, balanceDue).toLocaleString()}
                           </p>
+                          {balanceDue < 0 && (
+                            <p className="text-[10px] font-bold text-blue-600 dark:text-blue-400">
+                              Advance: LKR {Math.abs(balanceDue).toLocaleString()}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -7698,11 +7707,17 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                         if (displayBal <= 0 && stats.totalPayment > 0) {
                           statusLabel = 'Settled';
                           statusBadgeClass = 'bg-emerald-950/40 text-emerald-400 border border-emerald-800/50';
+                        } else if (displayBal <= 0 && stats.totalCredit === 0 && stats.totalPayment === 0) {
+                          statusLabel = 'No Dues';
+                          statusBadgeClass = 'bg-slate-800 text-slate-300 border border-slate-700';
                         } else if (stats.totalPayment > 0) {
                           statusLabel = 'Part paid';
                           statusBadgeClass = 'bg-amber-950/40 text-amber-400 border border-amber-800/50';
                         }
                       }
+
+                      const balanceDueDisplay = isRentAccount ? displayBal : Math.max(0, displayBal);
+                      const advanceCreditAmt = !isRentAccount && displayBal < 0 ? Math.abs(displayBal) : 0;
 
                       return (
                         <tr 
@@ -7732,8 +7747,13 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                             LKR {(isRentAccount ? rentSavedThisCycle : stats.totalPayment).toLocaleString()}
                           </td>
 
-                          <td className={`py-3.5 px-3 text-right font-black text-sm tabular-nums ${displayBal <= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                            LKR {Math.abs(displayBal).toLocaleString()}
+                          <td className={`py-3.5 px-3 text-right font-black text-sm tabular-nums ${balanceDueDisplay <= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                            <div>LKR {balanceDueDisplay.toLocaleString()}</div>
+                            {advanceCreditAmt > 0 && (
+                              <div className="text-[10px] font-bold text-blue-600 dark:text-blue-400 mt-0.5">
+                                Advance: LKR {advanceCreditAmt.toLocaleString()}
+                              </div>
+                            )}
                           </td>
 
                           <td className="py-3.5 px-3 font-medium">
@@ -8083,10 +8103,10 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                       Total Balance (Current)
                     </span>
                     <span className={`text-2xl sm:text-3xl font-extrabold ${balance > 0 ? (isRent ? 'text-blue-600' : 'text-red-600') : 'text-green-600'}`}>
-                      LKR {Math.abs(balance).toLocaleString()}
+                      LKR {(isRent ? Math.abs(balance) : Math.max(0, balance)).toLocaleString()}
                     </span>
                     <span className="text-[10px] font-semibold text-slate-500 mt-1">
-                      {isRent ? 'Active Saved' : (isService ? 'Balance Due' : (balance > 0 ? 'Until Cheque Passes (Owed)' : balance === 0 ? 'Zero Balance / No Due' : 'Advance Balance'))}
+                      {isRent ? 'Active Saved' : (isService ? (balance < 0 ? `Settled • Advance: LKR ${Math.abs(balance).toLocaleString()}` : 'Balance Due') : (balance > 0 ? 'Until Cheque Passes (Owed)' : balance === 0 ? 'Zero Balance / No Due' : `Settled • Advance: LKR ${Math.abs(balance).toLocaleString()}`))}
                     </span>
                   </div>
 
@@ -8114,10 +8134,10 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                       If Pass Cheque Total Balance
                     </span>
                     <span className={`text-2xl sm:text-3xl font-extrabold ${balanceIfPassCheque > 0 ? (isRent ? 'text-blue-700' : 'text-emerald-700') : 'text-emerald-800'}`}>
-                      LKR {Math.abs(balanceIfPassCheque).toLocaleString()}
+                      LKR {(isRent ? Math.abs(balanceIfPassCheque) : Math.max(0, balanceIfPassCheque)).toLocaleString()}
                     </span>
                     <span className="text-[10px] font-bold text-emerald-700 mt-1">
-                      {balanceIfPassCheque === 0 ? 'Fully Paid / Zero Due' : (balanceIfPassCheque > 0 ? 'Remaining Balance' : 'Advance Balance')}
+                      {balanceIfPassCheque === 0 ? 'Fully Paid / Zero Due' : (balanceIfPassCheque > 0 ? 'Remaining Balance' : `Settled • Advance: LKR ${Math.abs(balanceIfPassCheque).toLocaleString()}`)}
                     </span>
                   </div>
                 </div>
@@ -8135,19 +8155,30 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                       <span className="text-[10px] font-extrabold bg-amber-200/80 text-amber-900 px-2 py-0.5 rounded-full uppercase">On Hold</span>
                     </div>
                     <p className="text-[11px] text-amber-800 mt-1 font-medium leading-snug">
-                      Current Total Balance is <strong>LKR {Math.abs(balance).toLocaleString()}</strong>. Once cheques clear and pass, the balance will become <strong className="text-emerald-800 underline font-bold">LKR {Math.abs(balanceIfPassCheque).toLocaleString()}</strong>.
+                      Current Balance Due is <strong>LKR {(isRent ? Math.abs(balance) : Math.max(0, balance)).toLocaleString()}</strong>. Once cheques clear and pass, the balance due will become <strong className="text-emerald-800 underline font-bold">LKR {(isRent ? Math.abs(balanceIfPassCheque) : Math.max(0, balanceIfPassCheque)).toLocaleString()}</strong>{!isRent && balanceIfPassCheque < 0 ? ` (Advance: LKR ${Math.abs(balanceIfPassCheque).toLocaleString()})` : ''}.
                     </p>
                   </div>
                 </div>
               </div>
             ) : (
-              <div>
+              <div className="flex flex-col items-center">
                 <h2 className={`text-4xl font-bold ${balance > 0 ? (isRent ? 'text-blue-600' : 'text-red-600') : 'text-green-600'}`}>
-                  LKR {Math.abs(balance).toLocaleString()}
+                  LKR {(isRent ? Math.abs(balance) : Math.max(0, balance)).toLocaleString()}
                 </h2>
                 <p className="text-slate-400 text-[10px] font-bold uppercase tracking-widest mt-2">
-                  {isRent ? `Saved / Target LKR ${target.toLocaleString()}` : (isService ? 'Balance Due' : 'Total Balance')}
+                  {isRent
+                    ? `Saved / Target LKR ${target.toLocaleString()}`
+                    : balance <= 0
+                    ? 'Balance Due (Settled)'
+                    : isService
+                    ? 'Balance Due'
+                    : 'Total Balance Due'}
                 </p>
+                {!isRent && balance < 0 && (
+                  <span className="mt-2 inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-blue-50 text-blue-700 border border-blue-200">
+                    Overpaid / Advance Credit: LKR {Math.abs(balance).toLocaleString()}
+                  </span>
+                )}
               </div>
             )}
 
