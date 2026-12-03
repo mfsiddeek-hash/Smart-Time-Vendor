@@ -11569,13 +11569,17 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         return;
       }
 
-      // Deletion of records in Supabase
+      // Deletion of records in Supabase (including Items & Stock)
       const uid = authUser.id;
       await Promise.allSettled([
         supabase.from('transactions').delete().neq('id', '0'),
         supabase.from('contacts').delete().neq('id', '0'),
-        supabase.from('cashbook_entries').delete().neq('id', '0')
+        supabase.from('cashbook_entries').delete().neq('id', '0'),
+        supabase.from('daybook_items').delete().eq('user_id', uid)
       ]);
+
+      // Overwrite Items & Stock cloud snapshots (Storage JSON + Auth user_metadata) with empty array
+      await persistDaybookItems([], uid).catch(() => {});
 
       // Clear local storage and caches
       try {
@@ -11585,6 +11589,11 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         localStorage.removeItem(`st_cached_transactions_${uid}`);
         localStorage.removeItem('st_cashbook_entries');
         localStorage.removeItem(`st_cashbook_entries_${uid}`);
+        localStorage.removeItem('st_daybook_items');
+        localStorage.removeItem(`st_daybook_items_${uid}`);
+        localStorage.removeItem('st_daybook_items_ts');
+        localStorage.removeItem(`st_daybook_items_ts_${uid}`);
+        localStorage.removeItem(`st_daybook_deleted_ids_${uid}`);
       } catch (err) {
         console.warn('Cache clear error:', err);
       }
@@ -11593,11 +11602,15 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       setContacts([]);
       setTransactions([]);
       setCashbookEntries([]);
+      setDaybookItems([]);
+      daybookItemsRef.current = [];
+      setSelectedStockItemId(null);
+      setSellCartItems([]);
       setSelectedContact(null);
       setIsWipeModalOpen(false);
       setWipeAdminPassword('');
 
-      showProfileToast('All ledger records and transactions have been permanently wiped.', 'success');
+      showProfileToast('All ledger records, transactions, and Items & Stock have been permanently wiped.', 'success');
 
       // Reload page to re-initialize fresh empty state
       setTimeout(() => {
@@ -11648,7 +11661,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 <span>PERMANENT DATABASE RESET</span>
               </div>
               <p className="text-[11px] leading-relaxed text-rose-700 dark:text-rose-300">
-                This action cannot be undone. All transactions, contacts, cheques, cashbook entries, and service orders will be permanently wiped from the database.
+                This action cannot be undone. All transactions, contacts, cheques, cashbook entries, items &amp; stock, and service orders will be permanently wiped from the database.
               </p>
             </div>
 
@@ -12581,7 +12594,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                     <ShieldAlert size={18} /> Danger Zone: Reset Database Data
                   </div>
                   <p className="text-xs text-rose-600 dark:text-rose-400/80 leading-relaxed">
-                    Permanently wipes all customer transactions, ledger records, and service orders from Supabase. This action cannot be undone.
+                    Permanently wipes all customer transactions, ledger records, items &amp; stock, and service orders from Supabase. This action cannot be undone.
                   </p>
                   <button 
                     type="button"
