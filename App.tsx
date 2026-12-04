@@ -16071,17 +16071,27 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           .map(it => (it.sku || '').trim().toLowerCase())
           .filter(Boolean)
       );
+      if (trimmedSku) existingSkus.add(trimmedSku.toLowerCase());
       let candidate = '';
-      for (let attempt = 0; attempt < 50; attempt++) {
+      for (let attempt = 0; attempt < 100; attempt++) {
         const num = Math.floor(1000 + Math.random() * 9000);
-        const test = `SKU-${num}`;
+        const test = `#${num}`;
         if (!existingSkus.has(test.toLowerCase())) {
           candidate = test;
           break;
         }
       }
       if (!candidate) {
-        candidate = `SKU-${Date.now().toString().slice(-6)}`;
+        for (let n = 1000; n <= 9999; n++) {
+          const test = `#${n}`;
+          if (!existingSkus.has(test.toLowerCase())) {
+            candidate = test;
+            break;
+          }
+        }
+      }
+      if (!candidate) {
+        candidate = `#${Date.now().toString().slice(-4)}`;
       }
       setItemFormSku(candidate);
       setItemFormError('');
@@ -16224,29 +16234,33 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
               )}
             </div>
 
-            <div className="grid grid-cols-2 gap-2.5">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">SKU</label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="sm:col-span-2 space-y-1">
+                <label className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
+                  SKU
+                </label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    type="text"
+                    value={itemFormSku}
+                    onChange={e => { setItemFormSku(e.target.value); if (itemFormError) setItemFormError(''); }}
+                    placeholder="e.g. #1024"
+                    className={`flex-1 min-w-0 bg-slate-50 dark:bg-[#1a2538] border rounded-xl px-3 py-2.5 text-xs font-mono font-bold text-slate-800 dark:text-white outline-none focus:bg-white dark:focus:bg-[#131b2a] ${
+                      duplicateSkuItem
+                        ? 'border-rose-500 focus:border-rose-500'
+                        : 'border-slate-200 dark:border-[#26354d] focus:border-indigo-500'
+                    }`}
+                  />
                   <button
                     type="button"
                     onClick={generateUniqueAutoSku}
-                    className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+                    title="Generate new 4-digit SKU (#****)"
+                    className="px-3 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-[11px] font-bold flex items-center gap-1 shrink-0 active:scale-95 transition-all shadow-2xs"
                   >
-                    Auto
+                    <Hash size={13} />
+                    <span>Generate</span>
                   </button>
                 </div>
-                <input
-                  type="text"
-                  value={itemFormSku}
-                  onChange={e => { setItemFormSku(e.target.value); if (itemFormError) setItemFormError(''); }}
-                  placeholder="e.g. SKU-1024"
-                  className={`w-full bg-slate-50 dark:bg-[#1a2538] border rounded-xl px-3 py-2.5 text-xs font-mono font-bold text-slate-800 dark:text-white outline-none focus:bg-white dark:focus:bg-[#131b2a] ${
-                    duplicateSkuItem
-                      ? 'border-rose-500 focus:border-rose-500'
-                      : 'border-slate-200 dark:border-[#26354d] focus:border-indigo-500'
-                  }`}
-                />
                 {duplicateSkuItem && (
                   <p className="text-[10px] font-bold text-rose-600 dark:text-rose-400">
                     Duplicate SKU: already used by &ldquo;{duplicateSkuItem.item}&rdquo;
