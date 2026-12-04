@@ -1423,6 +1423,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
   };
 
   const handleSaveDaybookItem = async () => {
+    if (isSubmitting) return;
     setItemFormError('');
     const cleanName = itemFormName.trim();
     const cleanSku = itemFormSku.trim();
@@ -1446,24 +1447,19 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         return;
       }
     }
+
     const cleanCategory = (itemFormCustomCategory.trim() || itemFormCategory.trim());
     const qtyVal = parseFloat(itemFormQty) || 0;
     const costVal = parseFloat(itemFormCost) || 0;
     const wholesaleVal = parseFloat(itemFormWholesalePrice) || 0;
     const retailVal = parseFloat(itemFormRetailPrice) || 0;
     const nowIso = new Date().toISOString();
-
-    if (cleanCategory) {
-      const exists = customItemCategories.some(c => c.toLowerCase() === cleanCategory.toLowerCase());
-      if (!exists) {
-        await persistCustomItemCategories([...customItemCategories, cleanCategory]);
-      }
-    }
+    const editingId = editingDaybookItem?.id || null;
 
     let nextItems: DaybookStockItem[];
-    if (editingDaybookItem) {
+    if (editingId) {
       nextItems = currentStock.map(it =>
-        it.id === editingDaybookItem.id
+        it.id === editingId
           ? {
               ...it,
               item: cleanName || cleanSku,
@@ -1477,7 +1473,6 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             }
           : it
       );
-      showProfileToast('Item updated!');
     } else {
       const newItem: DaybookStockItem = {
         id: generateUUID(),
@@ -1492,12 +1487,22 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         updatedAt: nowIso
       };
       nextItems = [newItem, ...currentStock];
-      showProfileToast('Item added to inventory!');
+    }
+
+    // Close modal in the same render batch before cloud sync so the newly added item cannot trigger a false duplicate SKU error while awaiting Supabase
+    setIsDaybookItemModalOpen(false);
+    setEditingDaybookItem(null);
+    setItemFormError('');
+    showProfileToast(editingId ? 'Item updated!' : 'Item added to inventory!');
+
+    if (cleanCategory) {
+      const exists = customItemCategories.some(c => c.toLowerCase() === cleanCategory.toLowerCase());
+      if (!exists) {
+        persistCustomItemCategories([...customItemCategories, cleanCategory]).catch(() => {});
+      }
     }
 
     await persistDaybookItems(nextItems);
-    setIsDaybookItemModalOpen(false);
-    setEditingDaybookItem(null);
   };
 
   const handleDeleteDaybookItem = async (id: string) => {
