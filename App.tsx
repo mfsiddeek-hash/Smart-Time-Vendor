@@ -199,6 +199,72 @@ const formatCashbookItemsSummary = (items?: CashbookEntryItem[]): string => {
     .join(', ');
 };
 
+const isExcludedLegacyContactType = (rawType?: any): boolean => {
+  const t = String(rawType || '').trim().toUpperCase();
+  return t === 'VENDOR' || t === 'SUPPLIER';
+};
+
+const normalizeContactType = (rawType?: any): ContactType => {
+  const t = String(rawType || 'CUSTOMER').trim().toUpperCase();
+  if (t === 'RENT') return 'RENT';
+  if (t === 'SERVICE') return 'SERVICE';
+  return 'CUSTOMER';
+};
+
+const mapRawContact = (c: any, fallbackUid?: string): Contact => {
+  let parsedStatus = 'Pending';
+  let parsedAdvance = 0;
+  let parsedAdvDate = '';
+  let parsedOrderDate = '';
+  let parsedCollectedItems: string[] = [];
+  let parsedOtherCollectedItems = '';
+  let parsedDeviceIssue = '';
+  let parsedCity = '';
+  const endDateRaw = c?.end_date ?? c?.endDate;
+  if (typeof endDateRaw === 'string' && endDateRaw.trim()) {
+    try {
+      if (endDateRaw.trim().startsWith('{')) {
+        const parsed = JSON.parse(endDateRaw);
+        parsedStatus = parsed.status || 'Pending';
+        parsedAdvance = Number(parsed.advance) || 0;
+        parsedAdvDate = parsed.advanceDate || '';
+        parsedOrderDate = parsed.orderDate || '';
+        parsedCollectedItems = Array.isArray(parsed.collectedItems) ? parsed.collectedItems : [];
+        parsedOtherCollectedItems = parsed.otherCollectedItems || '';
+        parsedDeviceIssue = parsed.deviceIssue || '';
+        parsedCity = parsed.city || '';
+      } else {
+        parsedStatus = endDateRaw;
+      }
+    } catch {
+      parsedStatus = endDateRaw;
+    }
+  }
+  const normalizedType = normalizeContactType(c?.type);
+  const rawTarget = c?.target_amount ?? c?.targetAmount;
+  const parsedTarget = rawTarget != null ? Number(rawTarget) : (normalizedType === 'RENT' ? 30000 : undefined);
+  return {
+    id: String(c?.id || ''),
+    userId: c?.user_id || c?.userId || fallbackUid,
+    name: String(c?.name || '').trim() || 'Customer',
+    phone: String(c?.phone || ''),
+    city: String(c?.city || parsedCity || ''),
+    type: normalizedType,
+    balance: Number(c?.balance) || 0,
+    targetAmount: parsedTarget,
+    phoneModel: String(c?.start_date ?? c?.phoneModel ?? ''),
+    deviceIssue: c?.deviceIssue ?? parsedDeviceIssue,
+    serviceStatus: c?.serviceStatus ?? parsedStatus,
+    totalCost: c?.totalCost != null ? Number(c.totalCost) : (rawTarget != null ? Number(rawTarget) : 0),
+    advancePayment: c?.advancePayment != null ? Number(c.advancePayment) : parsedAdvance,
+    advanceDate: c?.advanceDate ?? parsedAdvDate,
+    orderDate: c?.orderDate ?? parsedOrderDate,
+    collectedItems: Array.isArray(c?.collectedItems) ? c.collectedItems : parsedCollectedItems,
+    otherCollectedItems: c?.otherCollectedItems ?? parsedOtherCollectedItems,
+    lastUpdated: String(c?.last_updated || c?.lastUpdated || new Date().toISOString())
+  };
+};
+
 export default function App() {
   const [currentView, setCurrentView] = useState<string>('DASHBOARD');
   const [activeTab, setActiveTab] = useState<ContactType>('CUSTOMER');
@@ -244,7 +310,9 @@ export default function App() {
       [
         'st_cached_user_profile',
         'st_cached_contacts',
+        'st_cached_contacts_ts',
         'st_cached_transactions',
+        'st_cached_transactions_ts',
         'st_cashbook_entries',
         'st_daybook_items',
         'st_daybook_items_ts',
@@ -266,12 +334,16 @@ export default function App() {
       if (prevUid && prevUid !== uid) {
         clearUnscopedUserCaches();
         setContacts([]);
+        contactsRef.current = [];
         setTransactions([]);
+        transactionsRef.current = [];
         setCashbookEntries([]);
         setDaybookItems([]);
         daybookItemsRef.current = [];
         setCustomItemCategories([]);
         lastStockMutationTsRef.current = 0;
+        lastContactsMutationTsRef.current = 0;
+        lastTxMutationTsRef.current = 0;
       }
       localStorage.setItem('st_last_uid', uid);
     } catch {}
@@ -299,25 +371,43 @@ export default function App() {
   
   const [contacts, setContacts] = useState<Contact[]>(() => {
     try {
-      const saved = localStorage.getItem('st_cached_contacts');
-      if (saved) return JSON.parse(saved);
+      const lastUid = localStorage.getItem('st_last_uid');
+      const saved = (lastUid ? localStorage.getItem(`st_cached_contacts_${lastUid}`) : null) || localStorage.getItem('st_cached_contacts');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) {
+          return parsed
+            .filter((c: any) => c && c.id && !isExcludedLegacyContactType(c.type))
+            .map((c: any) => mapRawContact(c, lastUid || undefined));
+        }
+      }
     } catch {}
     return [];
   });
   const [transactions, setTransactions] = useState<Transaction[]>(() => {
     try {
-      const saved = localStorage.getItem('st_cached_transactions');
-      if (saved) return JSON.parse(saved);
+      const lastUid = localStorage.getItem('st_last_uid');
+      const saved = (lastUid ? localStorage.getItem(`st_cached_transactions_${lastUid}`) : null) || localStorage.getItem('st_cached_transactions');
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (Array.isArray(parsed)) return parsed;
+      }
     } catch {}
     return [];
   });
   const [selectedContact, setSelectedContact] = useState<Contact | null>(null);
   const contactsRef = useRef(contacts);
+  contactsRef.current = contacts;
+  const transactionsRef = useRef<Transaction[]>(transactions);
+  transactionsRef.current = transactions;
+  const lastContactsMutationTsRef = useRef<number>(0);
+  const lastTxMutationTsRef = useRef<number>(0);
 
   // Cashbook / Sales & Expense state
   const [cashbookEntries, setCashbookEntries] = useState<CashbookEntry[]>(() => {
     try {
-      const saved = localStorage.getItem('st_cashbook_entries');
+      const lastUid = localStorage.getItem('st_last_uid');
+      const saved = (lastUid ? localStorage.getItem(`st_cashbook_entries_${lastUid}`) : null) || localStorage.getItem('st_cashbook_entries');
       if (saved) return JSON.parse(saved);
     } catch {}
     return [];
@@ -341,7 +431,8 @@ export default function App() {
   const [cashbookSubTab, setCashbookSubTab] = useState<'ENTRIES' | 'ITEMS'>('ENTRIES');
   const [daybookItems, setDaybookItems] = useState<DaybookStockItem[]>(() => {
     try {
-      const saved = localStorage.getItem('st_daybook_items');
+      const lastUid = localStorage.getItem('st_last_uid');
+      const saved = (lastUid ? localStorage.getItem(`st_daybook_items_${lastUid}`) : null) || localStorage.getItem('st_daybook_items');
       if (saved) return JSON.parse(saved);
     } catch {}
     return [];
@@ -746,6 +837,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       }
       fetchedUidRef.current = null;
       lastStockMutationTsRef.current = 0;
+      lastContactsMutationTsRef.current = 0;
+      lastTxMutationTsRef.current = 0;
       setAuthSession(null);
       setAuthUser(null);
       updateUserProfileState(null);
@@ -756,7 +849,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       setShopTagline('Mobile Phone Repair & Service');
       setShopReceiptTerms(DEFAULT_RECEIPT_TERMS);
       setContacts([]);
+      contactsRef.current = [];
       setTransactions([]);
+      transactionsRef.current = [];
       setCashbookEntries([]);
       setDaybookItems([]);
       daybookItemsRef.current = [];
@@ -959,6 +1054,254 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       }
     }
     return urlOrDataUrl;
+  };
+
+  const resolveActiveUserId = async (explicitUid?: string): Promise<string | undefined> => {
+    if (explicitUid) return explicitUid;
+    if (authUser?.id) return authUser.id;
+    if (authSession?.user?.id) return authSession.user.id;
+    try {
+      const { data } = await supabase.auth.getSession();
+      if (data?.session?.user?.id) return data.session.user.id;
+    } catch {}
+    return undefined;
+  };
+
+  const buildContactDbRow = (c: Contact, uid: string) => {
+    const cleanCity = (c.city || '').trim();
+    const isService = c.type === 'SERVICE';
+    const isRent = c.type === 'RENT';
+    const serviceMeta = isService
+      ? {
+          status: c.serviceStatus || 'Pending',
+          advance: Number(c.advancePayment) || 0,
+          advanceDate: c.advanceDate || '',
+          orderDate: c.orderDate || '',
+          collectedItems: Array.isArray(c.collectedItems) ? c.collectedItems : [],
+          otherCollectedItems: c.otherCollectedItems || '',
+          deviceIssue: c.deviceIssue || '',
+          ...(cleanCity ? { city: cleanCity } : {})
+        }
+      : null;
+    return {
+      id: c.id,
+      user_id: uid,
+      name: c.name,
+      phone: c.phone || '',
+      city: cleanCity,
+      type: normalizeContactType(c.type),
+      balance: Number(c.balance) || 0,
+      target_amount: isService ? (Number(c.totalCost ?? c.targetAmount) || 0) : (isRent ? (Number(c.targetAmount) || 30000) : null),
+      start_date: isService ? (c.phoneModel || '') : null,
+      end_date: isService ? JSON.stringify(serviceMeta) : (cleanCity ? JSON.stringify({ city: cleanCity }) : null),
+      last_updated: c.lastUpdated || new Date().toISOString()
+    };
+  };
+
+  const persistContactsCloud = async (
+    nextContacts: Contact[],
+    uid?: string,
+    options?: { deletedId?: string; skipTableUpsert?: boolean }
+  ) => {
+    const targetUid = await resolveActiveUserId(uid);
+    const nowTs = Date.now();
+    const normalizedList = nextContacts
+      .filter(c => c && c.id && !isExcludedLegacyContactType(c.type))
+      .map(c => ({ ...c, userId: c.userId || targetUid, type: normalizeContactType(c.type) }));
+
+    contactsRef.current = normalizedList;
+    lastContactsMutationTsRef.current = nowTs;
+    setContacts(normalizedList);
+
+    try {
+      if (targetUid) {
+        localStorage.setItem(`st_cached_contacts_${targetUid}`, JSON.stringify(normalizedList));
+        localStorage.setItem(`st_cached_contacts_ts_${targetUid}`, String(nowTs));
+        localStorage.setItem('st_last_uid', targetUid);
+        const delKey = `st_contacts_deleted_ids_${targetUid}`;
+        const prevDel: string[] = JSON.parse(localStorage.getItem(delKey) || '[]');
+        const currentIds = new Set(normalizedList.map(c => c.id));
+        const filteredDel = (Array.isArray(prevDel) ? prevDel : []).filter(d => !currentIds.has(String(d)));
+        if (options?.deletedId && !filteredDel.includes(options.deletedId)) {
+          filteredDel.push(options.deletedId);
+        }
+        localStorage.setItem(delKey, JSON.stringify(filteredDel));
+      }
+      localStorage.setItem('st_cached_contacts', JSON.stringify(normalizedList));
+      localStorage.setItem('st_cached_contacts_ts', String(nowTs));
+    } catch {}
+
+    if (targetUid) {
+      if (!options?.skipTableUpsert) {
+        try {
+          if (options?.deletedId) {
+            const { error: delErr } = await supabase.from('contacts').delete().eq('id', options.deletedId).eq('user_id', targetUid);
+            if (!delErr) {
+              try {
+                const delKey = `st_contacts_deleted_ids_${targetUid}`;
+                const prevDel = JSON.parse(localStorage.getItem(delKey) || '[]');
+                if (Array.isArray(prevDel)) {
+                  localStorage.setItem(delKey, JSON.stringify(prevDel.filter((d: string) => d !== options.deletedId)));
+                }
+              } catch {}
+            }
+          } else if (normalizedList.length > 0) {
+            const dbRows = normalizedList.map(c => buildContactDbRow(c, targetUid));
+            const upsertRes = await supabase.from('contacts').upsert(dbRows, { onConflict: 'id' });
+            if (upsertRes.error) {
+              const errMsg = (upsertRes.error.message || '').toLowerCase();
+              const isMissingTable = upsertRes.error.code === 'PGRST205' || (errMsg.includes('schema cache') && errMsg.includes('table')) || errMsg.includes('could not find the table');
+              if (!isMissingTable) {
+                const noCityRows = dbRows.map(({ city: _c, ...rest }) => rest);
+                const retryNoCity = await supabase.from('contacts').upsert(noCityRows, { onConflict: 'id' });
+                if (retryNoCity.error) {
+                  const minRows = dbRows.map(r => ({
+                    id: r.id,
+                    user_id: r.user_id,
+                    name: r.name,
+                    phone: r.phone,
+                    type: r.type,
+                    balance: r.balance
+                  }));
+                  const retryMin = await supabase.from('contacts').upsert(minRows, { onConflict: 'id' });
+                  if (retryMin.error) {
+                    for (const row of noCityRows) {
+                      try {
+                        const { id: rId, user_id: rUid, ...fields } = row as any;
+                        const { error: updErr } = await supabase.from('contacts').update(fields).eq('id', rId).eq('user_id', rUid);
+                        if (updErr) {
+                          await supabase.from('contacts').insert(row);
+                        }
+                      } catch {}
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } catch (dbErr) {
+          console.warn('Contacts table sync fallback:', dbErr);
+        }
+      }
+
+      // Mirror contacts JSON to Supabase Storage so customers never vanish across devices/reloads
+      try {
+        const blob = new Blob([JSON.stringify(normalizedList)], { type: 'application/json' });
+        const { error: storageErr } = await supabase.storage
+          .from('shop-logos')
+          .upload(`${targetUid}/contacts.json`, blob, {
+            contentType: 'application/json',
+            cacheControl: '0',
+            upsert: true,
+          });
+        if (storageErr) {
+          console.warn('Contacts storage upload warning:', storageErr.message);
+        }
+      } catch (e) {
+        console.warn('Contacts storage sync warning:', e);
+      }
+
+      // Mirror compact contacts snapshot in Supabase Auth user_metadata (capped <= 4500 chars)
+      try {
+        const compactContacts = normalizedList.map(c => ({
+          i: c.id,
+          n: c.name,
+          p: c.phone || '',
+          c: c.city || '',
+          t: c.type,
+          b: Number(c.balance) || 0,
+          l: c.lastUpdated || ''
+        }));
+        const serialized = JSON.stringify(compactContacts);
+        await supabase.auth.updateUser({
+          data: {
+            contacts_sync: serialized.length <= 4500 ? compactContacts : null,
+            contacts_sync_ts: nowTs
+          }
+        });
+      } catch (metaErr) {
+        console.warn('Contacts auth metadata sync warning:', metaErr);
+      }
+    }
+  };
+
+  const persistTransactionsCloud = async (
+    nextTx: Transaction[],
+    uid?: string,
+    options?: { deletedId?: string; skipTableUpsert?: boolean; validContactIds?: Set<string> }
+  ) => {
+    const targetUid = await resolveActiveUserId(uid);
+    const nowTs = Date.now();
+    transactionsRef.current = nextTx;
+    lastTxMutationTsRef.current = nowTs;
+    setTransactions(nextTx);
+
+    try {
+      if (targetUid) {
+        localStorage.setItem(`st_cached_transactions_${targetUid}`, JSON.stringify(nextTx));
+        localStorage.setItem(`st_cached_transactions_ts_${targetUid}`, String(nowTs));
+        localStorage.setItem('st_last_uid', targetUid);
+        const delKey = `st_tx_deleted_ids_${targetUid}`;
+        const prevDel: string[] = JSON.parse(localStorage.getItem(delKey) || '[]');
+        const currentIds = new Set(nextTx.map(t => t.id));
+        const filteredDel = (Array.isArray(prevDel) ? prevDel : []).filter(d => !currentIds.has(String(d)));
+        if (options?.deletedId && !filteredDel.includes(options.deletedId)) {
+          filteredDel.push(options.deletedId);
+        }
+        localStorage.setItem(delKey, JSON.stringify(filteredDel));
+      }
+      localStorage.setItem('st_cached_transactions', JSON.stringify(nextTx));
+      localStorage.setItem('st_cached_transactions_ts', String(nowTs));
+    } catch {}
+
+    if (targetUid) {
+      if (!options?.skipTableUpsert && nextTx.length > 0) {
+        try {
+          const validRows = nextTx
+            .filter(t => !options?.validContactIds || options.validContactIds.has(t.contactId))
+            .map(t => ({
+              id: t.id,
+              user_id: targetUid,
+              contact_id: t.contactId,
+              date: t.date,
+              amount: Number(t.amount) || 0,
+              type: t.type,
+              description: t.description || '',
+              payment_method: t.paymentMethod || null,
+              cheque_status: t.chequeStatus || null,
+              cheque_number: t.chequeNumber || null,
+              cheque_date: t.chequeDate || null,
+              balance_after: Number(t.balanceAfter) || 0
+            }));
+          if (validRows.length > 0) {
+            const upRes = await supabase.from('transactions').upsert(validRows, { onConflict: 'id' });
+            if (upRes.error) {
+              const errMsg = (upRes.error.message || '').toLowerCase();
+              const isColErr = upRes.error.code === 'PGRST204' || upRes.error.code === '42703' || errMsg.includes('column');
+              if (isColErr) {
+                const baseRows = validRows.map(({ payment_method: _pm, cheque_status: _cs, cheque_number: _cn, cheque_date: _cd, ...base }) => base);
+                await supabase.from('transactions').upsert(baseRows, { onConflict: 'id' });
+              }
+            }
+          }
+        } catch (txSyncErr) {
+          console.warn('Transactions table sync fallback:', txSyncErr);
+        }
+      }
+
+      try {
+        const blob = new Blob([JSON.stringify(nextTx)], { type: 'application/json' });
+        await supabase.storage
+          .from('shop-logos')
+          .upload(`${targetUid}/transactions.json`, blob, {
+            contentType: 'application/json',
+            cacheControl: '0',
+            upsert: true,
+          });
+      } catch (e) {
+        console.warn('Transactions storage sync warning:', e);
+      }
+    }
   };
 
   const persistDaybookItems = async (nextItems: DaybookStockItem[], uid?: string, deletedId?: string) => {
@@ -1827,15 +2170,10 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
         // Apply updates to transactions
         if (txIdsToCancel.size > 0) {
-          const updatedTxs = transactions.map(t =>
+          const updatedTxs = transactionsRef.current.map(t =>
             txIdsToCancel.has(t.id) ? { ...t, description: txIdsToCancel.get(t.id)! } : t
           );
-          setTransactions(updatedTxs);
-          try {
-            const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
-            localStorage.setItem(txKey, JSON.stringify(updatedTxs));
-            localStorage.setItem('st_cached_transactions', JSON.stringify(updatedTxs));
-          } catch {}
+          await persistTransactionsCloud(updatedTxs, authUser?.id, { skipTableUpsert: true });
           for (const [txId, newDesc] of txIdsToCancel.entries()) {
             try {
               let tq = supabase.from('transactions').update({ description: newDesc }).eq('id', txId);
@@ -1931,13 +2269,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             balanceAfter: 0,
             createdAt: nowIso
           };
-          const updatedTxs = [newTx, ...transactions];
-          setTransactions(updatedTxs);
-          try {
-            const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
-            localStorage.setItem(txKey, JSON.stringify(updatedTxs));
-            localStorage.setItem('st_cached_transactions', JSON.stringify(updatedTxs));
-          } catch {}
+          const updatedTxs = [newTx, ...transactionsRef.current];
+          await persistTransactionsCloud(updatedTxs, authUser?.id, { skipTableUpsert: true });
           if (authUser?.id) {
             try {
               await supabase.from('transactions').insert([{
@@ -2236,7 +2569,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
   }, [contacts, transactions]);
 
   const activeTotals = useMemo(() => {
-    const currentContacts = contacts.filter(c => c.type === activeTab);
+    const currentContacts = contacts.filter(c => normalizeContactType(c.type) === activeTab);
     let totalPayments = 0;
     let netBalance = 0;
 
@@ -2266,7 +2599,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     
     let filteredTransactions = [];
     if (reportTarget === 'CATEGORY') {
-      const categoryContacts = contacts.filter(c => c.type === activeTab).map(c => c.id);
+      const categoryContacts = contacts.filter(c => normalizeContactType(c.type) === activeTab).map(c => c.id);
       filteredTransactions = transactions.filter(t => categoryContacts.includes(t.contactId));
     } else if (selectedContact) {
       filteredTransactions = transactions.filter(t => t.contactId === selectedContact.id);
@@ -2463,7 +2796,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     try {
       const doc = new jsPDF();
       const timestamp = new Date().toLocaleString();
-      const currentContacts = contacts.filter(c => c.type === activeTab);
+      const currentContacts = contacts.filter(c => normalizeContactType(c.type) === activeTab);
       
       const start = normalizeToLocalMidnight(reportRange.start);
       const end = normalizeToLocalMidnight(reportRange.end);
@@ -4971,7 +5304,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
   };
 
   const fetchData = async (targetUserId?: string) => {
-    const activeUid = targetUserId || authUser?.id;
+    const activeUid = await resolveActiveUserId(targetUserId);
     if (!activeUid) {
       setIsLoading(false);
       return;
@@ -4979,11 +5312,167 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     setIsLoading(true);
     setDbStatus('checking');
     try {
+      const lastUid = typeof window !== 'undefined' ? localStorage.getItem('st_last_uid') : null;
+      const allowUnscopedFallback = !lastUid || lastUid === activeUid;
+
+      let localContacts: Contact[] = contactsRef.current.length > 0 ? [...contactsRef.current] : [];
+      let localContactsTs = lastContactsMutationTsRef.current || 0;
+      let deletedContactIds = new Set<string>();
+
+      let localTx: Transaction[] = transactionsRef.current.length > 0 ? [...transactionsRef.current] : [];
+      let localTxTs = lastTxMutationTsRef.current || 0;
+      let deletedTxIds = new Set<string>();
+
+      try {
+        const rawLocalC = localStorage.getItem(`st_cached_contacts_${activeUid}`) || (allowUnscopedFallback ? localStorage.getItem('st_cached_contacts') : null);
+        if (rawLocalC) {
+          const parsedC = JSON.parse(rawLocalC);
+          if (Array.isArray(parsedC) && parsedC.length > 0) {
+            const cMap = new Map<string, Contact>();
+            parsedC
+              .filter((c: any) => c && c.id && !isExcludedLegacyContactType(c.type))
+              .forEach((c: any) => {
+                const mapped = mapRawContact(c, activeUid);
+                cMap.set(mapped.id, mapped);
+              });
+            localContacts.forEach(c => {
+              if (c && c.id && !cMap.has(c.id)) cMap.set(c.id, mapRawContact(c, activeUid));
+            });
+            localContacts = Array.from(cMap.values());
+          }
+        }
+        const storedCTs = Number(
+          localStorage.getItem(`st_cached_contacts_ts_${activeUid}`) ||
+          (allowUnscopedFallback ? localStorage.getItem('st_cached_contacts_ts') : null) ||
+          '0'
+        );
+        if (storedCTs > localContactsTs) localContactsTs = storedCTs;
+        const rawDelC = localStorage.getItem(`st_contacts_deleted_ids_${activeUid}`);
+        if (rawDelC) {
+          const parsedDelC = JSON.parse(rawDelC);
+          if (Array.isArray(parsedDelC)) deletedContactIds = new Set(parsedDelC.map(String));
+        }
+
+        const rawLocalT = localStorage.getItem(`st_cached_transactions_${activeUid}`) || (allowUnscopedFallback ? localStorage.getItem('st_cached_transactions') : null);
+        if (rawLocalT) {
+          const parsedT = JSON.parse(rawLocalT);
+          if (Array.isArray(parsedT) && parsedT.length > 0) {
+            const tMap = new Map<string, Transaction>();
+            parsedT.filter((t: any) => t && t.id).forEach((t: any) => tMap.set(String(t.id), t));
+            localTx.forEach(t => { if (t && t.id && !tMap.has(t.id)) tMap.set(t.id, t); });
+            localTx = Array.from(tMap.values());
+          }
+        }
+        const storedTTs = Number(
+          localStorage.getItem(`st_cached_transactions_ts_${activeUid}`) ||
+          (allowUnscopedFallback ? localStorage.getItem('st_cached_transactions_ts') : null) ||
+          '0'
+        );
+        if (storedTTs > localTxTs) localTxTs = storedTTs;
+        const rawDelT = localStorage.getItem(`st_tx_deleted_ids_${activeUid}`);
+        if (rawDelT) {
+          const parsedDelT = JSON.parse(rawDelT);
+          if (Array.isArray(parsedDelT)) deletedTxIds = new Set(parsedDelT.map(String));
+        }
+      } catch {}
+
+      let storageContacts: Contact[] | null = null;
+      let storageTx: Transaction[] | null = null;
+      let metaContacts: Contact[] | null = null;
+      let metaContactsTs = 0;
+
       const [contactsRes, transRes, cashbookRes] = await Promise.all([
         supabase.from('contacts').select('*').eq('user_id', activeUid),
         supabase.from('transactions').select('*').eq('user_id', activeUid).order('date', { ascending: false }).order('created_at', { ascending: false }),
         supabase.from('cashbook_entries').select('*').eq('user_id', activeUid).order('date', { ascending: false }).order('created_at', { ascending: false }),
-        loadDaybookItemsCloud(activeUid).catch(() => {})
+        loadDaybookItemsCloud(activeUid).catch(() => {}),
+        (async () => {
+          try {
+            const { data: cBlob, error: cErr } = await supabase.storage
+              .from('shop-logos')
+              .download(`${activeUid}/contacts.json`);
+            if (!cErr && cBlob) {
+              const parsed = JSON.parse(await cBlob.text());
+              if (Array.isArray(parsed)) {
+                storageContacts = parsed
+                  .filter((c: any) => c && c.id && !isExcludedLegacyContactType(c.type))
+                  .map((c: any) => mapRawContact(c, activeUid));
+              }
+            }
+          } catch {}
+          if (storageContacts === null) {
+            try {
+              const { data: pubData } = supabase.storage
+                .from('shop-logos')
+                .getPublicUrl(`${activeUid}/contacts.json`);
+              if (pubData?.publicUrl) {
+                const bustRes = await fetch(`${pubData.publicUrl}?t=${Date.now()}`, { cache: 'no-store' });
+                if (bustRes.ok) {
+                  const parsed = await bustRes.json();
+                  if (Array.isArray(parsed)) {
+                    storageContacts = parsed
+                      .filter((c: any) => c && c.id && !isExcludedLegacyContactType(c.type))
+                      .map((c: any) => mapRawContact(c, activeUid));
+                  }
+                }
+              }
+            } catch {}
+          }
+        })(),
+        (async () => {
+          try {
+            let meta = authUser?.user_metadata;
+            if (!meta) {
+              const { data: uData } = await supabase.auth.getUser();
+              if (uData?.user?.id === activeUid) meta = uData.user.user_metadata;
+            }
+            if (Array.isArray(meta?.contacts_sync)) {
+              metaContacts = meta.contacts_sync
+                .filter((r: any) => r && (r.i || r.id) && !isExcludedLegacyContactType(r.t || r.type))
+                .map((r: any) => mapRawContact({
+                  id: r.i || r.id,
+                  name: r.n ?? r.name,
+                  phone: r.p ?? r.phone,
+                  city: r.c ?? r.city,
+                  type: r.t ?? r.type,
+                  balance: r.b ?? r.balance,
+                  lastUpdated: r.l ?? r.lastUpdated
+                }, activeUid));
+            }
+            if (meta?.contacts_sync_ts) {
+              metaContactsTs = Number(meta.contacts_sync_ts) || 0;
+            }
+          } catch {}
+        })(),
+        (async () => {
+          try {
+            const { data: tBlob, error: tErr } = await supabase.storage
+              .from('shop-logos')
+              .download(`${activeUid}/transactions.json`);
+            if (!tErr && tBlob) {
+              const parsed = JSON.parse(await tBlob.text());
+              if (Array.isArray(parsed)) {
+                storageTx = parsed.filter((t: any) => t && t.id);
+              }
+            }
+          } catch {}
+          if (storageTx === null) {
+            try {
+              const { data: pubData } = supabase.storage
+                .from('shop-logos')
+                .getPublicUrl(`${activeUid}/transactions.json`);
+              if (pubData?.publicUrl) {
+                const bustRes = await fetch(`${pubData.publicUrl}?t=${Date.now()}`, { cache: 'no-store' });
+                if (bustRes.ok) {
+                  const parsed = await bustRes.json();
+                  if (Array.isArray(parsed)) {
+                    storageTx = parsed.filter((t: any) => t && t.id);
+                  }
+                }
+              }
+            } catch {}
+          }
+        })()
       ]);
 
       if (contactsRes.error) {
@@ -5001,142 +5490,152 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         setDbStatus('connected');
       }
 
-      let mappedContacts: Contact[] = [];
+      // 1. Merge Contacts across DB table, Storage JSON, Auth metadata, and localStorage
+      const dbContacts: Contact[] | null = contactsRes.data
+        ? contactsRes.data
+            .filter((c: any) => c && c.id && !isExcludedLegacyContactType(c.type))
+            .map((c: any) => mapRawContact(c, activeUid))
+        : null;
+
+      const cloudContactMap = new Map<string, Contact>();
+      let needsContactPushBack = false;
+      const absorbContacts = (list: Contact[] | null, preferOnEqual: boolean = false) => {
+        if (!Array.isArray(list)) return;
+        for (const c of list) {
+          if (deletedContactIds.has(c.id)) {
+            needsContactPushBack = true;
+            continue;
+          }
+          const prev = cloudContactMap.get(c.id);
+          if (!prev) {
+            cloudContactMap.set(c.id, c);
+          } else {
+            const prevMs = Date.parse(prev.lastUpdated || '') || 0;
+            const nextMs = Date.parse(c.lastUpdated || '') || 0;
+            if (nextMs > prevMs || (preferOnEqual && nextMs >= prevMs)) {
+              cloudContactMap.set(c.id, c);
+            }
+          }
+        }
+      };
+      absorbContacts(metaContacts, false);
+      absorbContacts(storageContacts, false);
+      absorbContacts(dbContacts, true);
+
+      const hasRecentContactMutation = Date.now() - localContactsTs < 90_000;
+      const cloudContactList = Array.from(cloudContactMap.values());
+      const mergedContactMap = new Map<string, Contact>(cloudContactList.map(c => [c.id, c]));
+      localContacts.forEach(lContact => {
+        if (!lContact || !lContact.id || deletedContactIds.has(lContact.id)) return;
+        const existing = mergedContactMap.get(lContact.id);
+        if (existing) {
+          const lMs = Date.parse(lContact.lastUpdated || '') || 0;
+          const cMs = Date.parse(existing.lastUpdated || '') || 0;
+          if (lMs > cMs) {
+            mergedContactMap.set(lContact.id, lContact);
+            needsContactPushBack = true;
+          }
+        } else {
+          if (
+            hasRecentContactMutation ||
+            dbContacts === null ||
+            storageContacts === null ||
+            (localContactsTs > 0 && localContactsTs >= metaContactsTs) ||
+            cloudContactList.length === 0
+          ) {
+            mergedContactMap.set(lContact.id, mapRawContact(lContact, activeUid));
+            needsContactPushBack = true;
+          }
+        }
+      });
+
+      let mappedContacts: Contact[] = Array.from(mergedContactMap.values());
       let mappedTx: Transaction[] = [];
       let mappedCb: CashbookEntry[] = [];
 
-      if (contactsRes.data) {
-        mappedContacts = contactsRes.data
-          .filter((c: any) => c.type !== 'VENDOR' && c.type !== 'SUPPLIER')
-          .map((c: any) => {
-            let parsedStatus = 'Pending';
-            let parsedAdvance = 0;
-            let parsedAdvDate = '';
-            let parsedOrderDate = '';
-            let parsedCollectedItems: string[] = [];
-            let parsedOtherCollectedItems = '';
-            let parsedDeviceIssue = '';
-            let parsedCity = '';
-            if (c.end_date) {
-              try {
-                if (c.end_date.startsWith('{')) {
-                  const parsed = JSON.parse(c.end_date);
-                  parsedStatus = parsed.status || 'Pending';
-                  parsedAdvance = parsed.advance || 0;
-                  parsedAdvDate = parsed.advanceDate || '';
-                  parsedOrderDate = parsed.orderDate || '';
-                  parsedCollectedItems = Array.isArray(parsed.collectedItems) ? parsed.collectedItems : [];
-                  parsedOtherCollectedItems = parsed.otherCollectedItems || '';
-                  parsedDeviceIssue = parsed.deviceIssue || '';
-                  parsedCity = parsed.city || '';
-                } else {
-                  parsedStatus = c.end_date;
-                }
-              } catch {
-                parsedStatus = c.end_date;
-              }
-            }
-            return {
-              id: c.id,
-              userId: c.user_id,
-              name: c.name,
-              phone: c.phone || '',
-              city: c.city || parsedCity || '',
-              type: c.type,
-            balance: c.balance || 0, 
-            targetAmount: c.target_amount != null ? Number(c.target_amount) : (c.type === 'RENT' ? 30000 : undefined),
-            phoneModel: c.start_date || '',
-            deviceIssue: parsedDeviceIssue,
-            serviceStatus: parsedStatus,
-            totalCost: c.target_amount != null ? Number(c.target_amount) : 0,
-            advancePayment: parsedAdvance,
-            advanceDate: parsedAdvDate,
-            orderDate: parsedOrderDate,
-            collectedItems: parsedCollectedItems,
-            otherCollectedItems: parsedOtherCollectedItems,
-            lastUpdated: c.last_updated
-          };
-        });
-        setContacts(mappedContacts);
-        try { 
-          localStorage.setItem(`st_cached_contacts_${activeUid}`, JSON.stringify(mappedContacts));
-          localStorage.setItem('st_cached_contacts', JSON.stringify(mappedContacts)); 
-        } catch {}
-      }
+      // 2. Merge Transactions across DB table, Storage JSON, and localStorage
+      const attachMap = getTxAttachmentsMap(activeUid);
+      const legacyToSync: Array<{ id: string; desc: string; url: string; docType: 'Cheque' | 'Invoice' }> = [];
+      const mapDbTx = (t: any, trackLegacy: boolean): Transaction => {
+        const tId = String(t.id);
+        const parsedAtt = extractAttachmentToken(t.description);
+        const localAtt = attachMap[tId];
+        const resolvedUrl = parsedAtt.attachmentUrl || t.attachmentUrl || localAtt?.url || null;
+        const resolvedDocType = parsedAtt.attachmentDocType || t.attachmentDocType || localAtt?.docType || 'Cheque';
 
-      if (transRes.data) {
-        const attachMap = getTxAttachmentsMap(activeUid);
-        const legacyToSync: Array<{ id: string; desc: string; url: string; docType: 'Cheque' | 'Invoice' }> = [];
-        mappedTx = transRes.data.map((t: any) => {
-          const parsedAtt = extractAttachmentToken(t.description);
-          const localAtt = attachMap[t.id];
-          const resolvedUrl = parsedAtt.attachmentUrl || localAtt?.url || null;
-          const resolvedDocType = parsedAtt.attachmentDocType || localAtt?.docType || 'Cheque';
-
-          if (!parsedAtt.attachmentUrl && localAtt?.url) {
-            legacyToSync.push({
-              id: t.id,
-              desc: t.description || '',
-              url: localAtt.url,
-              docType: resolvedDocType
-            });
-          } else if (parsedAtt.attachmentUrl && (!localAtt || localAtt.url !== parsedAtt.attachmentUrl)) {
-            saveTxAttachment(t.id, parsedAtt.attachmentUrl, resolvedDocType, activeUid);
-          }
-
-          const parsedTx = parsePaymentMethod(t.description);
-          return {
-            id: t.id, 
-            userId: t.user_id,
-            contactId: t.contact_id, 
-            date: t.date, 
-            description: t.description,
-            amount: t.amount, 
-            type: t.type, 
-            paymentMethod: parsedTx.method,
-            chequeStatus: parsedTx.chequeStatus,
-            chequeNumber: parsedTx.chequeNumber,
-            chequeDate: parsedTx.chequeDate,
-            balanceAfter: t.balance_after,
-            hasAttachment: Boolean(resolvedUrl),
-            attachmentUrl: resolvedUrl,
-            attachmentDocType: resolvedUrl ? resolvedDocType : undefined,
-            createdAt: t.created_at || undefined
-          };
-        });
-        setTransactions(mappedTx);
-        try { 
-          localStorage.setItem(`st_cached_transactions_${activeUid}`, JSON.stringify(mappedTx));
-          localStorage.setItem('st_cached_transactions', JSON.stringify(mappedTx)); 
-        } catch {}
-
-        // Background-migrate older local-only Chrome attachments to Supabase so mobile & other browsers see them too
-        if (legacyToSync.length > 0) {
-          (async () => {
-            for (const item of legacyToSync) {
-              try {
-                const cloudUrl = await uploadTxAttachmentToCloud(item.url, item.id, item.docType, activeUid);
-                if (cloudUrl) {
-                  const cleanBase = stripAttachmentToken(item.desc);
-                  const newDesc = cleanBase ? `${cleanBase} • [ATT:${item.docType}|${cloudUrl}]` : `[ATT:${item.docType}|${cloudUrl}]`;
-                  await supabase.from('transactions').update({ description: newDesc }).eq('id', item.id).eq('user_id', activeUid);
-                  saveTxAttachment(item.id, cloudUrl, item.docType, activeUid);
-                  setTransactions(prev => prev.map(tx => tx.id === item.id ? {
-                    ...tx,
-                    description: newDesc,
-                    hasAttachment: true,
-                    attachmentUrl: cloudUrl,
-                    attachmentDocType: item.docType
-                  } : tx));
-                }
-              } catch (syncErr) {
-                console.warn('Legacy attachment cloud sync warning:', syncErr);
-              }
-            }
-          })();
+        if (trackLegacy && !parsedAtt.attachmentUrl && localAtt?.url) {
+          legacyToSync.push({
+            id: tId,
+            desc: t.description || '',
+            url: localAtt.url,
+            docType: resolvedDocType
+          });
+        } else if (parsedAtt.attachmentUrl && (!localAtt || localAtt.url !== parsedAtt.attachmentUrl)) {
+          saveTxAttachment(tId, parsedAtt.attachmentUrl, resolvedDocType, activeUid);
         }
-      }
 
+        const parsedTx = parsePaymentMethod(t.description, t.paymentMethod || t.payment_method, t.chequeStatus || t.cheque_status, t.chequeDate || t.cheque_date);
+        return {
+          id: tId,
+          userId: t.user_id || t.userId || activeUid,
+          contactId: String(t.contact_id || t.contactId || ''),
+          date: String(t.date || new Date().toISOString().slice(0, 10)),
+          description: t.description || '',
+          amount: Number(t.amount) || 0,
+          type: (t.type === 'PAYMENT' ? 'PAYMENT' : 'CREDIT') as TransactionType,
+          paymentMethod: parsedTx.method,
+          chequeStatus: parsedTx.chequeStatus,
+          chequeNumber: parsedTx.chequeNumber,
+          chequeDate: parsedTx.chequeDate,
+          balanceAfter: Number(t.balance_after ?? t.balanceAfter) || 0,
+          hasAttachment: Boolean(resolvedUrl),
+          attachmentUrl: resolvedUrl,
+          attachmentDocType: resolvedUrl ? resolvedDocType : undefined,
+          createdAt: t.created_at || t.createdAt || undefined
+        };
+      };
+
+      const dbTx: Transaction[] | null = transRes.data
+        ? transRes.data.map((t: any) => mapDbTx(t, true))
+        : null;
+
+      const cloudTxMap = new Map<string, Transaction>();
+      let needsTxPushBack = false;
+      const absorbTx = (list: Transaction[] | null, fromStorage: boolean) => {
+        if (!Array.isArray(list)) return;
+        for (const rawT of list) {
+          const t = fromStorage ? mapDbTx(rawT, false) : rawT;
+          if (!t.id || deletedTxIds.has(t.id)) {
+            needsTxPushBack = true;
+            continue;
+          }
+          if (!cloudTxMap.has(t.id)) {
+            cloudTxMap.set(t.id, t);
+          }
+        }
+      };
+      absorbTx(dbTx, false);
+      absorbTx(storageTx, true);
+
+      const hasRecentTxMutation = Date.now() - localTxTs < 90_000;
+      const mergedTxMap = new Map<string, Transaction>(cloudTxMap);
+      localTx.forEach(lTx => {
+        if (!lTx || !lTx.id || deletedTxIds.has(lTx.id)) return;
+        if (!mergedTxMap.has(lTx.id)) {
+          if (hasRecentTxMutation || dbTx === null || storageTx === null || cloudTxMap.size === 0) {
+            mergedTxMap.set(lTx.id, lTx);
+            needsTxPushBack = true;
+          }
+        }
+      });
+
+      mappedTx = Array.from(mergedTxMap.values()).sort((a, b) => {
+        const dCmp = (b.date || '').localeCompare(a.date || '');
+        if (dCmp !== 0) return dCmp;
+        return (b.createdAt || '').localeCompare(a.createdAt || '');
+      });
+
+      // 3. Cashbook Entries
       if (cashbookRes.data) {
         mappedCb = cashbookRes.data
           .filter((c: any) => c.type !== 'EXPENSE')
@@ -5159,7 +5658,113 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
               createdAt: c.created_at
             };
           });
+      } else {
+        mappedCb = cashbookEntries;
+      }
 
+      // 4. Auto-recover any missing CUSTOMER contact referenced by active ledger transactions
+      const knownContactIds = new Set(mappedContacts.map(c => c.id));
+      const recoveredContacts: Contact[] = [];
+      for (const tx of mappedTx) {
+        if (!tx.contactId || knownContactIds.has(tx.contactId) || deletedContactIds.has(tx.contactId) || isCancelledTransaction(tx)) {
+          continue;
+        }
+        const matchedCb = mappedCb.find(cb => cb.contactId === tx.contactId && (cb.contactName || '').trim());
+        let recoveredName = matchedCb?.contactName?.trim() || '';
+        if (!recoveredName && matchedCb?.description) {
+          const saleMatch = matchedCb.description.match(/^(?:Item Sale|Payment Received)\s*-\s*([^•(]+)/i);
+          if (saleMatch?.[1]) recoveredName = saleMatch[1].trim();
+        }
+        if (!recoveredName) {
+          recoveredName = `Customer #${tx.contactId.slice(0, 6).toUpperCase()}`;
+        }
+        const recovered: Contact = {
+          id: tx.contactId,
+          userId: activeUid,
+          name: recoveredName,
+          phone: '',
+          city: '',
+          type: 'CUSTOMER',
+          balance: 0,
+          lastUpdated: tx.createdAt || new Date().toISOString()
+        };
+        recoveredContacts.push(recovered);
+        knownContactIds.add(tx.contactId);
+        needsContactPushBack = true;
+      }
+      if (recoveredContacts.length > 0) {
+        mappedContacts = [...mappedContacts, ...recoveredContacts];
+      }
+
+      // Commit merged Contacts
+      if (mappedContacts.length > 0 || dbContacts !== null || storageContacts !== null) {
+        contactsRef.current = mappedContacts;
+        setContacts(mappedContacts);
+        try {
+          localStorage.setItem(`st_cached_contacts_${activeUid}`, JSON.stringify(mappedContacts));
+          localStorage.setItem('st_cached_contacts', JSON.stringify(mappedContacts));
+        } catch {}
+
+        const anyCloudMissingContacts =
+          mappedContacts.length > 0 && (
+            storageContacts === null ||
+            storageContacts.length < mappedContacts.length ||
+            (dbContacts !== null && dbContacts.length < mappedContacts.length)
+          );
+        if (needsContactPushBack || anyCloudMissingContacts) {
+          persistContactsCloud(mappedContacts, activeUid).catch(() => {});
+        }
+      }
+
+      // Commit merged Transactions
+      if (mappedTx.length > 0 || dbTx !== null || storageTx !== null) {
+        transactionsRef.current = mappedTx;
+        setTransactions(mappedTx);
+        try {
+          localStorage.setItem(`st_cached_transactions_${activeUid}`, JSON.stringify(mappedTx));
+          localStorage.setItem('st_cached_transactions', JSON.stringify(mappedTx));
+        } catch {}
+
+        const anyCloudMissingTx =
+          mappedTx.length > 0 && (
+            storageTx === null ||
+            storageTx.length < mappedTx.length ||
+            (dbTx !== null && dbTx.length < mappedTx.length)
+          );
+        if (needsTxPushBack || anyCloudMissingTx) {
+          persistTransactionsCloud(mappedTx, activeUid, {
+            validContactIds: new Set(mappedContacts.map(c => c.id))
+          }).catch(() => {});
+        }
+      }
+
+      // Background-migrate older local-only Chrome attachments to Supabase so mobile & other browsers see them too
+      if (legacyToSync.length > 0) {
+        (async () => {
+          for (const item of legacyToSync) {
+            try {
+              const cloudUrl = await uploadTxAttachmentToCloud(item.url, item.id, item.docType, activeUid);
+              if (cloudUrl) {
+                const cleanBase = stripAttachmentToken(item.desc);
+                const newDesc = cleanBase ? `${cleanBase} • [ATT:${item.docType}|${cloudUrl}]` : `[ATT:${item.docType}|${cloudUrl}]`;
+                await supabase.from('transactions').update({ description: newDesc }).eq('id', item.id).eq('user_id', activeUid);
+                saveTxAttachment(item.id, cloudUrl, item.docType, activeUid);
+                setTransactions(prev => prev.map(tx => tx.id === item.id ? {
+                  ...tx,
+                  description: newDesc,
+                  hasAttachment: true,
+                  attachmentUrl: cloudUrl,
+                  attachmentDocType: item.docType
+                } : tx));
+              }
+            } catch (syncErr) {
+              console.warn('Legacy attachment cloud sync warning:', syncErr);
+            }
+          }
+        })();
+      }
+
+      if (cashbookRes.data) {
         // Auto-link any customer or service sales payments if missing in Sales Daybook
         const existingCbIds = new Set(mappedCb.map(c => c.id));
         const existingCbInvKeys = new Set(
@@ -5389,6 +5994,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         activeUserDetected = false;
         fetchedUidRef.current = null;
         lastStockMutationTsRef.current = 0;
+        lastContactsMutationTsRef.current = 0;
+        lastTxMutationTsRef.current = 0;
         updateUserProfileState(null);
         setShopName('');
         setShopPhone('');
@@ -5397,7 +6004,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         setShopTagline('Mobile Phone Repair & Service');
         setShopReceiptTerms(DEFAULT_RECEIPT_TERMS);
         setContacts([]);
+        contactsRef.current = [];
         setTransactions([]);
+        transactionsRef.current = [];
         setCashbookEntries([]);
         setDaybookItems([]);
         daybookItemsRef.current = [];
@@ -5603,9 +6212,12 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     if (!addName.trim() || isSubmitting) return;
     setIsSubmitting(true);
     try {
-      const isService = editingContact ? editingContact.type === 'SERVICE' : activeTab === 'SERVICE';
-      const isRent = editingContact ? editingContact.type === 'RENT' : activeTab === 'RENT';
-      const contactType: ContactType = editingContact ? editingContact.type : activeTab;
+      const activeUid = await resolveActiveUserId();
+      const contactType: ContactType = editingContact
+        ? normalizeContactType(editingContact.type)
+        : (activeTab === 'SERVICE' || activeTab === 'RENT' ? activeTab : 'CUSTOMER');
+      const isService = contactType === 'SERVICE';
+      const isRent = contactType === 'RENT';
       const rentTargetVal = isRent ? (parseFloat(targetAmount) || 30000) : null;
       const costVal = isService ? (parseFloat(addTotalCost) || 0) : null;
       const advanceVal = isService ? (parseFloat(addAdvancePayment) || 0) : null;
@@ -5625,18 +6237,18 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       };
 
       const payload: any = { 
-        user_id: authUser?.id,
+        user_id: activeUid,
         name: addName.trim(), 
         phone: addPhone.trim(),
         city: cleanCity,
-        type: isService ? 'SERVICE' : contactType, 
+        type: contactType, 
         target_amount: isService ? costVal : rentTargetVal, 
         start_date: isService ? addPhoneModel.trim() : null,
         end_date: isService ? JSON.stringify(serviceMeta) : (cleanCity ? JSON.stringify({ city: cleanCity }) : null),
         last_updated: new Date().toISOString() 
       };
       
-      let res;
+      let res: any = { error: { message: 'No active user session' } };
       let contactId = editingContact?.id;
       const newId = editingContact ? editingContact.id : generateUUID();
       if (!editingContact) contactId = newId;
@@ -5644,83 +6256,95 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       const executeContactMutation = async (mutPayload: any) => {
         if (editingContact) {
           let q = supabase.from('contacts').update(mutPayload).eq('id', editingContact.id);
-          if (authUser?.id) q = q.eq('user_id', authUser.id);
+          if (activeUid) q = q.eq('user_id', activeUid);
           return await q.select();
         }
         return await supabase.from('contacts').insert([{ ...mutPayload, id: newId, balance: 0 }]).select();
       };
 
-      res = await executeContactMutation(payload);
+      if (activeUid) {
+        try {
+          res = await executeContactMutation(payload);
 
-      // If Supabase contacts table doesn't have a native `city` column yet, retry without `city` column
-      // (city is already preserved inside `end_date` JSON so it syncs across devices without errors!)
-      if (
-        res.error &&
-        (res.error.code === 'PGRST204' ||
-          res.error.code === '42703' ||
-          res.error.message?.toLowerCase().includes('city') ||
-          (res.error.message?.includes('schema cache') && !res.error.message?.includes('table')))
-      ) {
-        const { city: _omitCity, ...payloadWithoutCity } = payload;
-        res = await executeContactMutation(payloadWithoutCity);
+          if (
+            res.error &&
+            (res.error.code === 'PGRST204' ||
+              res.error.code === '42703' ||
+              res.error.message?.toLowerCase().includes('city') ||
+              (res.error.message?.includes('schema cache') && !res.error.message?.includes('table')))
+          ) {
+            const { city: _omitCity, ...payloadWithoutCity } = payload;
+            res = await executeContactMutation(payloadWithoutCity);
+          }
+
+          if (res.error) {
+            const msg = (res.error.message || '').toLowerCase();
+            const isMissingTable = res.error.code === 'PGRST205' || (msg.includes('schema cache') && msg.includes('table')) || msg.includes('could not find the table');
+            if (!isMissingTable && (res.error.code === 'PGRST204' || res.error.code === '42703' || msg.includes('column'))) {
+              res = await executeContactMutation({
+                user_id: activeUid,
+                name: payload.name,
+                phone: payload.phone,
+                type: payload.type
+              });
+            }
+          }
+        } catch (mutErr: any) {
+          res = { error: mutErr };
+        }
       }
 
-      if (res.error) {
-        if (res.error.code === 'PGRST205' || res.error.message?.includes('schema cache') || res.error.message?.includes('not find')) {
+      if (res.error || !res.data || res.data.length === 0) {
+        const errMsg = (res?.error?.message || '').toLowerCase();
+        const isMissingTable = res?.error?.code === 'PGRST205' || errMsg.includes('schema cache') || errMsg.includes('not find');
+        if (isMissingTable) {
           setDbStatus('needs_tables');
-          const fallbackContact: Contact = {
-            id: contactId || generateUUID(),
-            userId: authUser?.id,
-            name: addName.trim(), 
-            phone: addPhone.trim(),
-            city: cleanCity,
-            type: isService ? 'SERVICE' : contactType,
-            balance: 0,
-            targetAmount: isService ? costVal : (isRent ? rentTargetVal : null),
-            phoneModel: isService ? addPhoneModel.trim() : '',
-            deviceIssue: isService ? addDeviceIssue.trim() : undefined,
-            serviceStatus: addServiceStatus,
-            totalCost: costVal || 0,
-            advancePayment: advanceVal || 0,
-            advanceDate: effectiveAdvDate,
-            orderDate: effectiveOrderDate,
-            collectedItems: isService ? addCollectedItems : undefined,
-            otherCollectedItems: isService ? addOtherCollectedItems.trim() : undefined,
-            lastUpdated: new Date().toISOString()
-          };
-          if (editingContact) {
-            setContacts(prev => prev.map(c => c.id === editingContact.id ? fallbackContact : c));
-          } else {
-            setContacts(prev => [...prev, fallbackContact]);
-          }
-          try {
-            const cacheKey = authUser?.id ? `st_cached_contacts_${authUser.id}` : 'st_cached_contacts';
-            const currentCache = JSON.parse(localStorage.getItem(cacheKey) || '[]');
-            const nextCache = editingContact 
-              ? currentCache.map((c: any) => c.id === editingContact.id ? fallbackContact : c)
-              : [...currentCache, fallbackContact];
-            localStorage.setItem(cacheKey, JSON.stringify(nextCache));
-            localStorage.setItem('st_cached_contacts', JSON.stringify(nextCache));
-          } catch {}
-          showProfileToast("Saved locally! Run Supabase SQL setup to sync to cloud.", "error");
-          setAddName(''); 
-          setAddPhone(''); 
-          setAddCity('');
-          setAddPhoneModel('');
-          setAddDeviceIssue('');
-          setAddTotalCost('');
-          setAddAdvancePayment('');
-          setAddOrderDate(new Date().toISOString().slice(0, 10));
-          setAddAdvanceDate(new Date().toISOString().slice(0, 10));
-          setAddServiceStatus('Pending');
-          setAddCollectedItems([]);
-          setAddOtherCollectedItems('');
-          setTargetAmount('30000'); 
-          setEditingContact(null);
-          handleBack();
-          return;
         }
-        throw res.error;
+        const fallbackContact: Contact = {
+          id: contactId || generateUUID(),
+          userId: activeUid,
+          name: addName.trim(), 
+          phone: addPhone.trim(),
+          city: cleanCity,
+          type: contactType,
+          balance: editingContact ? editingContact.balance : 0,
+          targetAmount: isService ? costVal : (isRent ? rentTargetVal : null),
+          phoneModel: isService ? addPhoneModel.trim() : '',
+          deviceIssue: isService ? addDeviceIssue.trim() : undefined,
+          serviceStatus: addServiceStatus,
+          totalCost: costVal || 0,
+          advancePayment: advanceVal || 0,
+          advanceDate: effectiveAdvDate,
+          orderDate: effectiveOrderDate,
+          collectedItems: isService ? addCollectedItems : undefined,
+          otherCollectedItems: isService ? addOtherCollectedItems.trim() : undefined,
+          lastUpdated: new Date().toISOString()
+        };
+        const currentList = contactsRef.current;
+        const nextContacts = editingContact
+          ? currentList.map(c => c.id === editingContact.id ? fallbackContact : c)
+          : [fallbackContact, ...currentList.filter(c => c.id !== fallbackContact.id)];
+        await persistContactsCloud(nextContacts, activeUid, { skipTableUpsert: true });
+        if (selectedContact?.id === editingContact?.id) {
+          setSelectedContact(fallbackContact);
+        }
+        showProfileToast(editingContact ? 'Customer updated & synced!' : 'Customer saved & synced!');
+        setAddName(''); 
+        setAddPhone(''); 
+        setAddCity('');
+        setAddPhoneModel('');
+        setAddDeviceIssue('');
+        setAddTotalCost('');
+        setAddAdvancePayment('');
+        setAddOrderDate(new Date().toISOString().slice(0, 10));
+        setAddAdvanceDate(new Date().toISOString().slice(0, 10));
+        setAddServiceStatus('Pending');
+        setAddCollectedItems([]);
+        setAddOtherCollectedItems('');
+        setTargetAmount('30000'); 
+        setEditingContact(null);
+        handleBack();
+        return;
       }
       
       if (res.data) {
@@ -5728,12 +6352,12 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         const savedData = res.data[0];
         const updatedContact: Contact = {
           id: savedData.id,
-          userId: savedData.user_id,
+          userId: savedData.user_id || activeUid,
           name: savedData.name,
           phone: savedData.phone || '',
           city: savedData.city || cleanCity || '',
-          type: savedData.type,
-          balance: savedData.balance || 0,
+          type: normalizeContactType(savedData.type || contactType),
+          balance: Number(savedData.balance) || 0,
           targetAmount: isRent ? (rentTargetVal || 30000) : (savedData.target_amount != null ? Number(savedData.target_amount) : costVal),
           phoneModel: savedData.start_date || '',
           deviceIssue: isService ? addDeviceIssue.trim() : undefined,
@@ -5744,8 +6368,11 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           orderDate: effectiveOrderDate,
           collectedItems: isService ? addCollectedItems : undefined,
           otherCollectedItems: isService ? addOtherCollectedItems.trim() : undefined,
-          lastUpdated: savedData.last_updated
+          lastUpdated: savedData.last_updated || new Date().toISOString()
         };
+
+        let nextServiceTxList = [...transactionsRef.current];
+        let serviceTxChanged = false;
 
         // If it is a new SERVICE order, automatically record transactions for Total Cost & Advance Payment with explicit dates!
         if (isService && contactId && !editingContact) {
@@ -5753,7 +6380,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
           if (costVal && costVal > 0) {
             const costTx = {
-              user_id: authUser?.id,
+              user_id: activeUid,
               contact_id: contactId,
               date: effectiveOrderDate,
               amount: costVal,
@@ -5780,7 +6407,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           if (advanceVal && advanceVal > 0) {
             const balAfter = Math.max(0, (costVal || 0) - advanceVal);
             const advTx = {
-              user_id: authUser?.id,
+              user_id: activeUid,
               contact_id: contactId,
               date: effectiveAdvDate,
               amount: advanceVal,
@@ -5802,7 +6429,6 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 createdAt: advRes.data[0].created_at || new Date().toISOString()
               });
 
-              // Automatically record advance payment in Cashbook Sales under Repair Charges
               await recordOrUpdateServicePaymentInCashbook({
                 txId: advRes.data[0].id,
                 contactId: contactId,
@@ -5816,19 +6442,20 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           }
 
           if (newTxList.length > 0) {
-            setTransactions(prev => [...newTxList, ...prev]);
+            nextServiceTxList = [...newTxList, ...nextServiceTxList];
+            serviceTxChanged = true;
           }
         } else if (isService && editingContact) {
-          // If editing an existing service order, sync transactions for Total Cost and Advance Payment including updated dates!
-          const existingCostTx = transactions.find(t => t.contactId === editingContact.id && t.description === 'Service Total Cost');
+          const existingCostTx = nextServiceTxList.find(t => t.contactId === editingContact.id && t.description === 'Service Total Cost');
           if (existingCostTx) {
             if (costVal !== null && costVal > 0 && (costVal !== existingCostTx.amount || effectiveOrderDate !== existingCostTx.date)) {
               await supabase.from('transactions').update({ amount: costVal, date: effectiveOrderDate }).eq('id', existingCostTx.id);
-              setTransactions(prev => prev.map(t => t.id === existingCostTx.id ? { ...t, amount: costVal, date: effectiveOrderDate } : t));
+              nextServiceTxList = nextServiceTxList.map(t => t.id === existingCostTx.id ? { ...t, amount: costVal, date: effectiveOrderDate } : t);
+              serviceTxChanged = true;
             }
           } else if (costVal && costVal > 0) {
             const costTx = {
-              user_id: authUser?.id,
+              user_id: activeUid,
               contact_id: editingContact.id,
               date: effectiveOrderDate,
               amount: costVal,
@@ -5838,7 +6465,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             };
             const cRes = await supabase.from('transactions').insert([costTx]).select();
             if (cRes.data?.[0]) {
-              setTransactions(prev => [{
+              nextServiceTxList = [{
                 id: cRes.data[0].id,
                 userId: cRes.data[0].user_id,
                 contactId: cRes.data[0].contact_id,
@@ -5848,15 +6475,17 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 type: cRes.data[0].type,
                 balanceAfter: cRes.data[0].balance_after,
                 createdAt: cRes.data[0].created_at || new Date().toISOString()
-              }, ...prev]);
+              }, ...nextServiceTxList];
+              serviceTxChanged = true;
             }
           }
 
-          const existingAdvTx = transactions.find(t => t.contactId === editingContact.id && t.description === 'Advance Payment');
+          const existingAdvTx = nextServiceTxList.find(t => t.contactId === editingContact.id && t.description === 'Advance Payment');
           if (existingAdvTx) {
             if (advanceVal !== null && advanceVal > 0 && (advanceVal !== existingAdvTx.amount || effectiveAdvDate !== existingAdvTx.date)) {
               await supabase.from('transactions').update({ amount: advanceVal, date: effectiveAdvDate }).eq('id', existingAdvTx.id);
-              setTransactions(prev => prev.map(t => t.id === existingAdvTx.id ? { ...t, amount: advanceVal, date: effectiveAdvDate } : t));
+              nextServiceTxList = nextServiceTxList.map(t => t.id === existingAdvTx.id ? { ...t, amount: advanceVal, date: effectiveAdvDate } : t);
+              serviceTxChanged = true;
               await recordOrUpdateServicePaymentInCashbook({
                 txId: existingAdvTx.id,
                 contactId: editingContact.id,
@@ -5868,12 +6497,13 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
               });
             } else if (advanceVal === 0) {
               await supabase.from('transactions').delete().eq('id', existingAdvTx.id);
-              setTransactions(prev => prev.filter(t => t.id !== existingAdvTx.id));
+              nextServiceTxList = nextServiceTxList.filter(t => t.id !== existingAdvTx.id);
+              serviceTxChanged = true;
               await removeServicePaymentFromCashbook(existingAdvTx.id);
             }
           } else if (advanceVal && advanceVal > 0) {
             const advTx = {
-              user_id: authUser?.id,
+              user_id: activeUid,
               contact_id: editingContact.id,
               date: effectiveAdvDate,
               amount: advanceVal,
@@ -5883,7 +6513,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             };
             const aRes = await supabase.from('transactions').insert([advTx]).select();
             if (aRes.data?.[0]) {
-              setTransactions(prev => [{
+              nextServiceTxList = [{
                 id: aRes.data[0].id,
                 userId: aRes.data[0].user_id,
                 contactId: aRes.data[0].contact_id,
@@ -5893,7 +6523,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 type: aRes.data[0].type,
                 balanceAfter: aRes.data[0].balance_after,
                 createdAt: aRes.data[0].created_at || new Date().toISOString()
-              }, ...prev]);
+              }, ...nextServiceTxList];
+              serviceTxChanged = true;
               await recordOrUpdateServicePaymentInCashbook({
                 txId: aRes.data[0].id,
                 contactId: editingContact.id,
@@ -5906,19 +6537,19 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             }
           }
         }
-        
+
+        if (serviceTxChanged) {
+          await persistTransactionsCloud(nextServiceTxList, activeUid, { skipTableUpsert: true });
+        }
+
+        const currentContacts = contactsRef.current;
         const nextContacts = editingContact 
-          ? contacts.map(c => c.id === editingContact.id ? updatedContact : c)
-          : [...contacts, updatedContact];
-        setContacts(nextContacts);
+          ? currentContacts.map(c => c.id === editingContact.id ? updatedContact : c)
+          : [updatedContact, ...currentContacts.filter(c => c.id !== updatedContact.id)];
+        await persistContactsCloud(nextContacts, activeUid, { skipTableUpsert: true });
         if (selectedContact?.id === editingContact?.id) {
           setSelectedContact(updatedContact);
         }
-        try {
-          const cacheKey = authUser?.id ? `st_cached_contacts_${authUser.id}` : 'st_cached_contacts';
-          localStorage.setItem(cacheKey, JSON.stringify(nextContacts));
-          localStorage.setItem('st_cached_contacts', JSON.stringify(nextContacts));
-        } catch {}
       }
       
       setAddName(''); 
@@ -5946,22 +6577,21 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       alert("Access Denied: You do not have permission to delete data. Only authorized users with Delete Data Rights can delete records.");
       return;
     }
-    const contact = contacts.find(c => c.id === id);
+    const contact = contactsRef.current.find(c => c.id === id);
     const itemLabel = contact?.type === 'SERVICE' ? 'Service Order' : (contact?.type === 'RENT' ? 'Rent Record' : 'Contact');
     if (!window.confirm(`Delete this ${itemLabel} entirely? All transactions will be lost.`)) return;
     setIsSubmitting(true);
     try {
-      let tq = supabase.from('transactions').delete().eq('contact_id', id);
-      let cq = supabase.from('contacts').delete().eq('id', id);
-      if (authUser?.id) {
-        tq = tq.eq('user_id', authUser.id);
-        cq = cq.eq('user_id', authUser.id);
+      const activeUid = await resolveActiveUserId();
+      if (activeUid) {
+        let tq = supabase.from('transactions').delete().eq('contact_id', id).eq('user_id', activeUid);
+        let cq = supabase.from('contacts').delete().eq('id', id).eq('user_id', activeUid);
+        await tq;
+        await cq;
       }
-      await tq;
-      await cq;
 
       // Delete linked cashbook entries for transactions belonging to this contact
-      const contactTx = transactions.filter(t => t.contactId === id);
+      const contactTx = transactionsRef.current.filter(t => t.contactId === id);
       for (const t of contactTx) {
         await removeLinkedCashbookEntry(t.id);
       }
@@ -5974,7 +6604,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       for (const ref of refPatterns) {
         try {
           let cbq = supabase.from('cashbook_entries').delete().eq('reference_no', ref);
-          if (authUser?.id) cbq = cbq.eq('user_id', authUser.id);
+          if (activeUid) cbq = cbq.eq('user_id', activeUid);
           await cbq;
         } catch (e) {}
       }
@@ -5982,15 +6612,18 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         const txIds = new Set(contactTx.map(t => t.id));
         const next = prev.filter(e => !txIds.has(e.id) && !refPatterns.includes(e.referenceNo || ''));
         try {
-          const cacheKey = authUser?.id ? `st_cashbook_entries_${authUser.id}` : 'st_cashbook_entries';
+          const cacheKey = activeUid ? `st_cashbook_entries_${activeUid}` : 'st_cashbook_entries';
           localStorage.setItem(cacheKey, JSON.stringify(next));
           localStorage.setItem('st_cashbook_entries', JSON.stringify(next));
         } catch {}
         return next;
       });
 
-      setContacts(prev => prev.filter(c => c.id !== id));
-      setTransactions(prev => prev.filter(t => t.contactId !== id));
+      const nextContacts = contactsRef.current.filter(c => c.id !== id);
+      const nextTransactions = transactionsRef.current.filter(t => t.contactId !== id);
+      await persistContactsCloud(nextContacts, activeUid, { deletedId: id, skipTableUpsert: true });
+      await persistTransactionsCloud(nextTransactions, activeUid, { skipTableUpsert: true });
+
       if (selectedContact?.id === id) {
         setSelectedContact(null);
       }
@@ -6009,10 +6642,11 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
     if (!window.confirm("Target achieved! Clear savings for this cycle and start fresh?")) return;
     setIsSubmitting(true);
     try {
-      let tq = supabase.from('transactions').delete().eq('contact_id', id);
-      if (authUser?.id) tq = tq.eq('user_id', authUser.id);
-      await tq;
-      setTransactions(transactions.filter(t => t.contactId !== id));
+      const activeUid = await resolveActiveUserId();
+      if (activeUid) {
+        await supabase.from('transactions').delete().eq('contact_id', id).eq('user_id', activeUid);
+      }
+      await persistTransactionsCloud(transactionsRef.current.filter(t => t.contactId !== id), activeUid, { skipTableUpsert: true });
       alert("New cycle started!");
     } catch (err: any) { alert(err.message); }
     finally { setIsSubmitting(false); }
@@ -6064,13 +6698,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         }
       }
 
-      const newTransactions = transactions.filter(t => t.id !== editingTransaction.id);
-      setTransactions(newTransactions);
-      try {
-        const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
-        localStorage.setItem(txKey, JSON.stringify(newTransactions));
-        localStorage.setItem('st_cached_transactions', JSON.stringify(newTransactions));
-      } catch {}
+      const activeUid = await resolveActiveUserId();
+      const newTransactions = transactionsRef.current.filter(t => t.id !== editingTransaction.id);
+      await persistTransactionsCloud(newTransactions, activeUid, { deletedId: editingTransaction.id, skipTableUpsert: true });
       setEditingTransaction(null);
       setTransAttachmentUrl(null);
       setTransItems([]);
@@ -6214,8 +6844,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         }
       };
 
+      const activeUid = await resolveActiveUserId();
       const txPayload = { 
-        user_id: authUser?.id,
+        user_id: activeUid,
         contact_id: selectedContact.id, 
         date: effectiveTxDate, 
         amount: amountVal, 
@@ -6223,92 +6854,91 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         description: dbDescription, 
         balance_after: 0 
       };
-      let res;
-      if (editingTransaction) { 
-        let q = supabase.from('transactions').update(txPayload).eq('id', editingTransaction.id);
-        if (authUser?.id) q = q.eq('user_id', authUser.id);
-        res = await q.select(); 
-      } else { 
-        res = await supabase.from('transactions').insert([txPayload]).select(); 
-      }
-      if (res.error) {
-        if (res.error.code === 'PGRST205' || res.error.message?.includes('schema cache') || res.error.message?.includes('not find')) {
-          setDbStatus('needs_tables');
-          const txId = pendingTxKey;
-          saveTxAttachment(txId, cloudAttachmentUrl, transAttachmentDocType);
-          const fallbackTx: Transaction = {
-            id: txId,
-            contactId: selectedContact.id,
-            date: effectiveTxDate,
-            amount: amountVal,
-            type: transType,
-            paymentMethod: hasTxPaymentMeta ? transPaymentMethod : undefined,
-            chequeStatus: hasTxPaymentMeta && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque') ? transChequeStatus : undefined,
-            chequeNumber: hasTxPaymentMeta && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque') ? transChequeNumber.trim() : undefined,
-            chequeDate: hasTxPaymentMeta && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque') ? transChequeDate : undefined,
-            description: dbDescription,
-            balanceAfter: 0,
-            hasAttachment: Boolean(cloudAttachmentUrl),
-            attachmentUrl: cloudAttachmentUrl,
-            attachmentDocType: cloudAttachmentUrl ? transAttachmentDocType : undefined,
-            createdAt: editingTransaction?.createdAt || new Date().toISOString()
-          };
-          if (editingTransaction) {
-            setTransactions(prev => prev.map(t => t.id === editingTransaction.id ? fallbackTx : t));
-          } else {
-            setTransactions(prev => [fallbackTx, ...prev]);
+      let res: any = { error: { message: 'No active user session' } };
+      if (activeUid) {
+        try {
+          if (editingTransaction) { 
+            let q = supabase.from('transactions').update(txPayload).eq('id', editingTransaction.id).eq('user_id', activeUid);
+            res = await q.select(); 
+          } else { 
+            res = await supabase.from('transactions').insert([{ ...txPayload, id: pendingTxKey }]).select(); 
           }
-
-          await applyStockDeductionIfEnabled();
-
-          if (shouldLinkToCashbook) {
-            const isChequeOrSplit = transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque';
-            if (isChequeOrSplit && transChequeStatus === 'BOUNCED') {
-              await removeLinkedCashbookEntry(fallbackTx.id);
-            } else {
-              await recordOrUpdateLinkedCashbookEntry({
-                txId: fallbackTx.id,
-                contactId: selectedContact.id,
-                contactName: selectedContact.name,
-                contactType: selectedContact.type,
-                txType: transType,
-                phoneModel: selectedContact.phoneModel,
-                amount: amountVal,
-                date: effectiveTxDate,
-                paymentMethod: transIsUnpaidCredit ? 'Credit' : transPaymentMethod,
-                descriptionNote: cleanFormattedDesc,
-                isAdvance: cleanFormattedDesc?.toLowerCase().includes('advance'),
-                categoryOverride: shouldLinkItemSale ? (validTransItems[0]?.category || '') : undefined,
-                items: shouldLinkItemSale ? validTransItems : undefined,
-                isItemCreditSale: shouldLinkItemSale,
-                linkedInvoiceNo: activeLinkedInv || undefined
-              });
-            }
-          } else if (editingTransaction && !shouldLinkToCashbook) {
-            await removeLinkedCashbookEntry(editingTransaction.id);
-          }
-
-          try {
-            const currentTx = JSON.parse(localStorage.getItem('st_cached_transactions') || '[]');
-            const nextTx = editingTransaction 
-              ? currentTx.map((t: any) => t.id === editingTransaction.id ? fallbackTx : t)
-              : [fallbackTx, ...currentTx];
-            localStorage.setItem('st_cached_transactions', JSON.stringify(nextTx));
-          } catch {}
-          showProfileToast("Saved locally! Run Supabase SQL setup to sync to cloud.", "error");
-          setEditingTransaction(null);
-          setTransLinkedInvoiceNo(null);
-          setTransItems([]);
-          handleBack();
-          return;
+        } catch (txMutErr: any) {
+          res = { error: txMutErr };
         }
-        throw res.error;
+      }
+      if (res.error || !res.data || res.data.length === 0) {
+        const errMsg = (res?.error?.message || '').toLowerCase();
+        if (res?.error?.code === 'PGRST205' || errMsg.includes('schema cache') || errMsg.includes('not find')) {
+          setDbStatus('needs_tables');
+        }
+        const txId = pendingTxKey;
+        saveTxAttachment(txId, cloudAttachmentUrl, transAttachmentDocType, activeUid);
+        const fallbackTx: Transaction = {
+          id: txId,
+          userId: activeUid,
+          contactId: selectedContact.id,
+          date: effectiveTxDate,
+          amount: amountVal,
+          type: transType,
+          paymentMethod: hasTxPaymentMeta ? transPaymentMethod : undefined,
+          chequeStatus: hasTxPaymentMeta && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque') ? transChequeStatus : undefined,
+          chequeNumber: hasTxPaymentMeta && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque') ? transChequeNumber.trim() : undefined,
+          chequeDate: hasTxPaymentMeta && (transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque') ? transChequeDate : undefined,
+          description: dbDescription,
+          balanceAfter: 0,
+          hasAttachment: Boolean(cloudAttachmentUrl),
+          attachmentUrl: cloudAttachmentUrl,
+          attachmentDocType: cloudAttachmentUrl ? transAttachmentDocType : undefined,
+          createdAt: editingTransaction?.createdAt || new Date().toISOString()
+        };
+        const nextTxList = editingTransaction
+          ? transactionsRef.current.map(t => t.id === editingTransaction.id ? fallbackTx : t)
+          : [fallbackTx, ...transactionsRef.current.filter(t => t.id !== fallbackTx.id)];
+        await persistTransactionsCloud(nextTxList, activeUid, { skipTableUpsert: true });
+
+        await applyStockDeductionIfEnabled();
+
+        if (shouldLinkToCashbook) {
+          const isChequeOrSplit = transPaymentMethod === 'Cheque' || transPaymentMethod === 'Cash + Cheque';
+          if (isChequeOrSplit && transChequeStatus === 'BOUNCED') {
+            await removeLinkedCashbookEntry(fallbackTx.id);
+          } else {
+            await recordOrUpdateLinkedCashbookEntry({
+              txId: fallbackTx.id,
+              contactId: selectedContact.id,
+              contactName: selectedContact.name,
+              contactType: selectedContact.type,
+              txType: transType,
+              phoneModel: selectedContact.phoneModel,
+              amount: amountVal,
+              date: effectiveTxDate,
+              paymentMethod: transIsUnpaidCredit ? 'Credit' : transPaymentMethod,
+              descriptionNote: cleanFormattedDesc,
+              isAdvance: cleanFormattedDesc?.toLowerCase().includes('advance'),
+              categoryOverride: shouldLinkItemSale ? (validTransItems[0]?.category || '') : undefined,
+              items: shouldLinkItemSale ? validTransItems : undefined,
+              isItemCreditSale: shouldLinkItemSale,
+              linkedInvoiceNo: activeLinkedInv || undefined
+            });
+          }
+        } else if (editingTransaction && !shouldLinkToCashbook) {
+          await removeLinkedCashbookEntry(editingTransaction.id);
+        }
+
+        showProfileToast('Transaction saved & synced!');
+        setEditingTransaction(null);
+        setTransLinkedInvoiceNo(null);
+        setTransItems([]);
+        handleBack();
+        return;
       }
       if (res.data) {
         const savedId = res.data[0].id;
-        saveTxAttachment(savedId, cloudAttachmentUrl, transAttachmentDocType);
+        saveTxAttachment(savedId, cloudAttachmentUrl, transAttachmentDocType, activeUid);
         const saved: Transaction = { 
           id: savedId, 
+          userId: res.data[0].user_id || activeUid,
           contactId: res.data[0].contact_id, 
           date: res.data[0].date, 
           description: res.data[0].description, 
@@ -6325,14 +6955,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           createdAt: editingTransaction?.createdAt || res.data[0].created_at || new Date().toISOString()
         };
         const updatedTxList = editingTransaction
-          ? transactions.map(t => t.id === editingTransaction.id ? saved : t)
-          : [saved, ...transactions];
-        setTransactions(updatedTxList);
-        try {
-          const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
-          localStorage.setItem(txKey, JSON.stringify(updatedTxList));
-          localStorage.setItem('st_cached_transactions', JSON.stringify(updatedTxList));
-        } catch {}
+          ? transactionsRef.current.map(t => t.id === editingTransaction.id ? saved : t)
+          : [saved, ...transactionsRef.current.filter(t => t.id !== saved.id)];
+        await persistTransactionsCloud(updatedTxList, activeUid, { skipTableUpsert: true });
 
         await applyStockDeductionIfEnabled();
 
@@ -6421,15 +7046,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       description: updatedDesc
     };
 
-    setTransactions(prev => {
-      const nextTxList = prev.map(t => t.id === tx.id ? updatedTx : t);
-      try {
-        const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
-        localStorage.setItem(txKey, JSON.stringify(nextTxList));
-        localStorage.setItem('st_cached_transactions', JSON.stringify(nextTxList));
-      } catch {}
-      return nextTxList;
-    });
+    const nextTxList = transactionsRef.current.map(t => t.id === tx.id ? updatedTx : t);
+    await persistTransactionsCloud(nextTxList, authUser?.id, { skipTableUpsert: true });
 
     // Update transactions table in Supabase while preserving original sale/transaction date
     try {
@@ -6616,7 +7234,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
   };
 
   const renderDashboard = () => {
-    const currentTabContacts = contacts.filter(c => c.type === activeTab);
+    const currentTabContacts = contacts.filter(c => normalizeContactType(c.type) === activeTab);
 
     // Compute pending cheques count & total strictly for contacts in the CURRENT active tab
     const contactsWithPendingCheques = currentTabContacts.filter(c => {
@@ -7806,7 +8424,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
             {/* Table Footer */}
             <div className="flex flex-col sm:flex-row items-center justify-between gap-2 pt-3 border-t border-slate-100 dark:border-[#1e2a3c] text-xs text-slate-400 dark:text-slate-500 font-semibold">
-              <span>Showing {filtered.length} of {contacts.filter(c => c.type === activeTab).length} {activeTab.toLowerCase()}s</span>
+              <span>Showing {filtered.length} of {currentTabContacts.length} {activeTab.toLowerCase()}s</span>
               <span>Tip: select a {activeTab.toLowerCase()} to see their full payment history.</span>
             </div>
           </div>
@@ -10617,7 +11235,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
   const handleExportBackup = () => {
     try {
-      const customerContacts = contacts.filter(c => c.type === 'CUSTOMER');
+      const customerContacts = contacts.filter(c => normalizeContactType(c.type) === 'CUSTOMER');
       const customerIdSet = new Set(customerContacts.map(c => c.id));
       const customerTransactions = transactions.filter(t => customerIdSet.has(t.contactId));
 
@@ -10836,10 +11454,11 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
       const restoredParts: string[] = [];
 
       // 1. Restore Customers (+ Customer Ledger Transactions)
-      let currentContactIdSet = new Set(contacts.map(c => c.id));
+      const currentContactsSnapshot = contactsRef.current;
+      let currentContactIdSet = new Set(currentContactsSnapshot.map(c => c.id));
       if (importIncludeCustomers) {
-        const nonCustomerContacts = contacts.filter(c => c.type !== 'CUSTOMER');
-        const oldCustomerIds = contacts.filter(c => c.type === 'CUSTOMER').map(c => c.id);
+        const nonCustomerContacts = currentContactsSnapshot.filter(c => normalizeContactType(c.type) !== 'CUSTOMER');
+        const oldCustomerIds = currentContactsSnapshot.filter(c => normalizeContactType(c.type) === 'CUSTOMER').map(c => c.id);
 
         if (isReplace && targetUid) {
           if (oldCustomerIds.length > 0) {
@@ -10849,42 +11468,23 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         }
 
         const custMap = new Map<string, Contact>(
-          (isReplace ? [] : contacts.filter(c => c.type === 'CUSTOMER')).map(c => [c.id, c])
+          (isReplace ? [] : currentContactsSnapshot.filter(c => normalizeContactType(c.type) === 'CUSTOMER')).map(c => [c.id, c])
         );
         incomingCustomers.forEach(c => custMap.set(c.id, c));
         const finalContacts = [...nonCustomerContacts, ...Array.from(custMap.values())];
         currentContactIdSet = new Set(finalContacts.map(c => c.id));
 
         if (targetUid && incomingCustomers.length > 0) {
-          const contactRows = incomingCustomers.map(c => {
-            const cleanCity = (c.city || '').trim();
-            return {
-              id: c.id,
-              user_id: targetUid,
-              name: c.name,
-              phone: c.phone || '',
-              city: cleanCity,
-              type: 'CUSTOMER',
-              balance: Number(c.balance) || 0,
-              target_amount: null,
-              start_date: null,
-              end_date: cleanCity ? JSON.stringify({ city: cleanCity }) : null,
-              last_updated: c.lastUpdated || new Date().toISOString()
-            };
-          });
+          const contactRows = incomingCustomers.map(c => buildContactDbRow(c, targetUid));
           await upsertChunks('contacts', contactRows, ({ city: _c, ...rest }) => rest);
         }
 
-        setContacts(finalContacts);
-        try {
-          if (targetUid) localStorage.setItem(`st_cached_contacts_${targetUid}`, JSON.stringify(finalContacts));
-          localStorage.setItem('st_cached_contacts', JSON.stringify(finalContacts));
-        } catch {}
+        await persistContactsCloud(finalContacts, targetUid, { skipTableUpsert: true });
 
         const oldCustIdSet = new Set(oldCustomerIds);
         const preservedTransactions = isReplace
-          ? transactions.filter(t => !oldCustIdSet.has(t.contactId))
-          : transactions;
+          ? transactionsRef.current.filter(t => !oldCustIdSet.has(t.contactId))
+          : transactionsRef.current;
         const txMap = new Map<string, Transaction>(preservedTransactions.map(t => [t.id, t]));
         incomingTransactions.forEach(t => {
           if (currentContactIdSet.has(t.contactId)) {
@@ -10915,11 +11515,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           await upsertChunks('transactions', txRows, ({ payment_method: _pm, cheque_status: _cs, cheque_number: _cn, cheque_date: _cd, ...base }) => base);
         }
 
-        setTransactions(finalTransactions);
-        try {
-          if (targetUid) localStorage.setItem(`st_cached_transactions_${targetUid}`, JSON.stringify(finalTransactions));
-          localStorage.setItem('st_cached_transactions', JSON.stringify(finalTransactions));
-        } catch {}
+        await persistTransactionsCloud(finalTransactions, targetUid, { skipTableUpsert: true });
 
         restoredParts.push(`Customers (${incomingCustomers.length})`);
       }
@@ -11583,15 +12179,25 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         supabase.from('daybook_items').delete().eq('user_id', uid)
       ]);
 
-      // Overwrite Items & Stock cloud snapshots (Storage JSON + Auth user_metadata) with empty array
-      await persistDaybookItems([], uid).catch(() => {});
+      // Overwrite Contacts, Transactions, and Items & Stock cloud snapshots with empty arrays
+      await Promise.allSettled([
+        persistContactsCloud([], uid, { skipTableUpsert: true }),
+        persistTransactionsCloud([], uid, { skipTableUpsert: true }),
+        persistDaybookItems([], uid)
+      ]);
 
       // Clear local storage and caches
       try {
         localStorage.removeItem('st_cached_contacts');
         localStorage.removeItem(`st_cached_contacts_${uid}`);
+        localStorage.removeItem('st_cached_contacts_ts');
+        localStorage.removeItem(`st_cached_contacts_ts_${uid}`);
+        localStorage.removeItem(`st_contacts_deleted_ids_${uid}`);
         localStorage.removeItem('st_cached_transactions');
         localStorage.removeItem(`st_cached_transactions_${uid}`);
+        localStorage.removeItem('st_cached_transactions_ts');
+        localStorage.removeItem(`st_cached_transactions_ts_${uid}`);
+        localStorage.removeItem(`st_tx_deleted_ids_${uid}`);
         localStorage.removeItem('st_cashbook_entries');
         localStorage.removeItem(`st_cashbook_entries_${uid}`);
         localStorage.removeItem('st_daybook_items');
@@ -11605,7 +12211,9 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
       // Clear React states
       setContacts([]);
+      contactsRef.current = [];
       setTransactions([]);
+      transactionsRef.current = [];
       setCashbookEntries([]);
       setDaybookItems([]);
       daybookItemsRef.current = [];
@@ -13138,9 +13746,10 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
 
       // 2. Link to Customer Credit Book if customer matched (use the same ID so Cashbook & Ledger stay 1:1)
       if (matchedContact && instInvLinkToLedger) {
+        const activeUid = await resolveActiveUserId();
         const txId = newEntryId;
         const txPayload = {
-          user_id: authUser?.id,
+          user_id: activeUid,
           contact_id: matchedContact.id,
           type: 'PAYMENT' as TransactionType,
           amount: amountVal,
@@ -13152,14 +13761,19 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           cheque_date: instInvPaymentMethod === 'Cheque' ? instInvChequeDueDate : null
         };
 
-        try {
-          await supabase.from('transactions').insert([{ id: txId, ...txPayload }]);
-        } catch (txErr) {
-          console.warn('Supabase transaction insert error:', txErr);
+        let txInsOk = false;
+        if (activeUid) {
+          try {
+            const txRes = await supabase.from('transactions').insert([{ id: txId, ...txPayload }]);
+            txInsOk = !txRes.error;
+          } catch (txErr) {
+            console.warn('Supabase transaction insert error:', txErr);
+          }
         }
 
         const newTx: Transaction = {
           id: txId,
+          userId: activeUid,
           contactId: matchedContact.id,
           type: 'PAYMENT',
           amount: amountVal,
@@ -13173,13 +13787,8 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           createdAt: new Date().toISOString()
         };
 
-        const updatedTxList = [newTx, ...transactions];
-        setTransactions(updatedTxList);
-        try {
-          const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
-          localStorage.setItem(txKey, JSON.stringify(updatedTxList));
-          localStorage.setItem('st_cached_transactions', JSON.stringify(updatedTxList));
-        } catch {}
+        const updatedTxList = [newTx, ...transactionsRef.current];
+        await persistTransactionsCloud(updatedTxList, activeUid, { skipTableUpsert: txInsOk });
       }
 
       showProfileToast(`Sale #${invNo} saved to Sales Details (+ LKR ${amountVal.toLocaleString()})!`);
@@ -16498,6 +17107,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
 
     setIsSubmitting(true);
     try {
+      const activeUid = await resolveActiveUserId();
       const nowIso = new Date().toISOString();
 
       // 1. Create New Customer if requested
@@ -16508,7 +17118,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         const cleanCity = sellNewCustomerCity.trim();
         const contactPayload: any = {
           id: newContactId,
-          user_id: authUser?.id,
+          user_id: activeUid,
           name: cleanName,
           phone: cleanPhone,
           city: cleanCity,
@@ -16518,25 +17128,39 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           last_updated: nowIso
         };
 
-        try {
-          let cRes = await supabase.from('contacts').insert([contactPayload]).select();
-          if (
-            cRes.error &&
-            (cRes.error.code === 'PGRST204' ||
-              cRes.error.code === '42703' ||
-              cRes.error.message?.toLowerCase().includes('city') ||
-              (cRes.error.message?.includes('schema cache') && !cRes.error.message?.includes('table')))
-          ) {
-            const { city: _omitCity, ...withoutCity } = contactPayload;
-            cRes = await supabase.from('contacts').insert([withoutCity]).select();
+        let cInsertOk = false;
+        if (activeUid) {
+          try {
+            let cRes = await supabase.from('contacts').insert([contactPayload]).select();
+            if (
+              cRes.error &&
+              (cRes.error.code === 'PGRST204' ||
+                cRes.error.code === '42703' ||
+                cRes.error.message?.toLowerCase().includes('city') ||
+                (cRes.error.message?.includes('schema cache') && !cRes.error.message?.includes('table')))
+            ) {
+              const { city: _omitCity, ...withoutCity } = contactPayload;
+              cRes = await supabase.from('contacts').insert([withoutCity]).select();
+            }
+            if (cRes.error) {
+              cRes = await supabase.from('contacts').insert([{
+                id: newContactId,
+                user_id: activeUid,
+                name: cleanName,
+                phone: cleanPhone,
+                type: 'CUSTOMER' as ContactType,
+                balance: 0
+              }]).select();
+            }
+            cInsertOk = !cRes.error;
+          } catch (cErr) {
+            console.warn('Supabase new customer insert fallback:', cErr);
           }
-        } catch (cErr) {
-          console.warn('Supabase new customer insert fallback:', cErr);
         }
 
         const newContact: Contact = {
           id: newContactId,
-          userId: authUser?.id,
+          userId: activeUid,
           name: cleanName,
           phone: cleanPhone,
           city: cleanCity,
@@ -16545,13 +17169,8 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           lastUpdated: nowIso
         };
         resolvedContact = newContact;
-        const nextContacts = [newContact, ...contacts];
-        setContacts(nextContacts);
-        try {
-          const cacheKey = authUser?.id ? `st_cached_contacts_${authUser.id}` : 'st_cached_contacts';
-          localStorage.setItem(cacheKey, JSON.stringify(nextContacts));
-          localStorage.setItem('st_cached_contacts', JSON.stringify(nextContacts));
-        } catch {}
+        const nextContacts = [newContact, ...contactsRef.current.filter(c => c.id !== newContactId)];
+        await persistContactsCloud(nextContacts, activeUid, { skipTableUpsert: cInsertOk });
       }
 
       if (!resolvedContact) return;
@@ -16605,7 +17224,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
       const txId = generateUUID();
       const rawSellAttachment = (isChequeMethod || isSplitMethod) ? transAttachmentUrl : null;
       const cloudSellAttachmentUrl = rawSellAttachment
-        ? await uploadTxAttachmentToCloud(rawSellAttachment, txId, transAttachmentDocType, authUser?.id)
+        ? await uploadTxAttachmentToCloud(rawSellAttachment, txId, transAttachmentDocType, activeUid)
         : null;
 
       const sellDescParts: string[] = [formattedDesc, encodeCashbookItemsToken(validItems)];
@@ -16617,7 +17236,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
 
       const txPayload = {
         id: txId,
-        user_id: authUser?.id,
+        user_id: activeUid,
         contact_id: resolvedContact.id,
         date: effectiveTxDate,
         amount: saleTotal,
@@ -16626,14 +17245,18 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         balance_after: 0
       };
 
-      try {
-        await supabase.from('transactions').insert([txPayload]).select();
-      } catch (txErr) {
-        console.warn('Supabase stock sale transaction warning:', txErr);
+      let txInsertOk = false;
+      if (activeUid) {
+        try {
+          const txRes = await supabase.from('transactions').insert([txPayload]).select();
+          txInsertOk = !txRes.error;
+        } catch (txErr) {
+          console.warn('Supabase stock sale transaction warning:', txErr);
+        }
       }
 
       if (cloudSellAttachmentUrl) {
-        saveTxAttachment(txId, cloudSellAttachmentUrl, transAttachmentDocType);
+        saveTxAttachment(txId, cloudSellAttachmentUrl, transAttachmentDocType, activeUid);
       }
 
       const isPendingChq = (isChequeMethod || isSplitMethod) && sellChequeStatus === 'PENDING';
@@ -16647,7 +17270,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
 
       const savedTx: Transaction = {
         id: txId,
-        userId: authUser?.id,
+        userId: activeUid,
         contactId: resolvedContact.id,
         date: effectiveTxDate,
         description: dbDescription,
@@ -16666,13 +17289,8 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
         createdAt: new Date().toISOString()
       };
 
-      const nextTxList = [savedTx, ...transactions];
-      setTransactions(nextTxList);
-      try {
-        const txKey = authUser?.id ? `st_cached_transactions_${authUser.id}` : 'st_cached_transactions';
-        localStorage.setItem(txKey, JSON.stringify(nextTxList));
-        localStorage.setItem('st_cached_transactions', JSON.stringify(nextTxList));
-      } catch {}
+      const nextTxList = [savedTx, ...transactionsRef.current];
+      await persistTransactionsCloud(nextTxList, activeUid, { skipTableUpsert: txInsertOk });
 
       // 4. Sync Sale (including Credit, Cash, Cheque, Card, Bank, Cash + Cheque) to Sales Details
       const resolvedCat = sellCategory.trim() || validItems[0]?.category || '';
@@ -16731,7 +17349,10 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
     if (!isSellStockModalOpen) return null;
 
     const existingCustomers = contacts
-      .filter(c => c.type === 'CUSTOMER' || c.type === 'SERVICE')
+      .filter(c => {
+        const nt = normalizeContactType(c.type);
+        return nt === 'CUSTOMER' || nt === 'SERVICE';
+      })
       .filter(c => {
         if (!sellCustomerSearch.trim()) return true;
         const q = sellCustomerSearch.toLowerCase();
