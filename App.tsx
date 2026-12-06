@@ -1186,7 +1186,8 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
 
       // Mirror contacts JSON to Supabase Storage so customers never vanish across devices/reloads
       try {
-        const blob = new Blob([JSON.stringify(normalizedList)], { type: 'application/json' });
+        const jsonStr = JSON.stringify(normalizedList);
+        const blob = new Blob([jsonStr], { type: 'application/json' });
         const { error: storageErr } = await supabase.storage
           .from('shop-logos')
           .upload(`${targetUid}/contacts.json`, blob, {
@@ -1195,13 +1196,21 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
             upsert: true,
           });
         if (storageErr) {
-          console.warn('Contacts storage upload warning:', storageErr.message);
+          console.warn('Contacts storage upload warning, retrying text/plain:', storageErr.message);
+          const fallbackBlob = new Blob([jsonStr], { type: 'text/plain;charset=utf-8' });
+          await supabase.storage
+            .from('shop-logos')
+            .upload(`${targetUid}/contacts.json`, fallbackBlob, {
+              contentType: 'text/plain',
+              cacheControl: '0',
+              upsert: true,
+            });
         }
       } catch (e) {
         console.warn('Contacts storage sync warning:', e);
       }
 
-      // Mirror compact contacts snapshot in Supabase Auth user_metadata (capped <= 4500 chars)
+      // Mirror compact contacts snapshot in Supabase Auth user_metadata (fit as many as possible within 4500 chars)
       try {
         const compactContacts = normalizedList.map(c => ({
           i: c.id,
@@ -1212,10 +1221,20 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
           b: Number(c.balance) || 0,
           l: c.lastUpdated || ''
         }));
-        const serialized = JSON.stringify(compactContacts);
+        let boundedMeta = compactContacts;
+        if (JSON.stringify(boundedMeta).length > 4500) {
+          boundedMeta = [];
+          let runningLen = 2;
+          for (const item of compactContacts) {
+            const itemStr = JSON.stringify(item);
+            if (runningLen + itemStr.length + 1 > 4450) break;
+            boundedMeta.push(item);
+            runningLen += itemStr.length + 1;
+          }
+        }
         await supabase.auth.updateUser({
           data: {
-            contacts_sync: serialized.length <= 4500 ? compactContacts : null,
+            contacts_sync: boundedMeta,
             contacts_sync_ts: nowTs
           }
         });
@@ -5662,7 +5681,7 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         mappedCb = cashbookEntries;
       }
 
-      // 4. Auto-recover any missing CUSTOMER contact referenced by active ledger transactions
+      // 4. Auto-recover any missing CUSTOMER contact referenced by active ledger transactions or sales entries
       const knownContactIds = new Set(mappedContacts.map(c => c.id));
       const recoveredContacts: Contact[] = [];
       for (const tx of mappedTx) {
@@ -5690,6 +5709,26 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         };
         recoveredContacts.push(recovered);
         knownContactIds.add(tx.contactId);
+        needsContactPushBack = true;
+      }
+      for (const cb of mappedCb) {
+        if (!cb.contactId || knownContactIds.has(cb.contactId) || deletedContactIds.has(cb.contactId)) {
+          continue;
+        }
+        const cleanCbName = (cb.contactName || '').trim();
+        if (!cleanCbName || /^walk-?in/i.test(cleanCbName)) continue;
+        const recovered: Contact = {
+          id: cb.contactId,
+          userId: activeUid,
+          name: cleanCbName,
+          phone: '',
+          city: '',
+          type: 'CUSTOMER',
+          balance: 0,
+          lastUpdated: cb.createdAt || new Date().toISOString()
+        };
+        recoveredContacts.push(recovered);
+        knownContactIds.add(cb.contactId);
         needsContactPushBack = true;
       }
       if (recoveredContacts.length > 0) {
@@ -12170,12 +12209,12 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
         return;
       }
 
-      // Deletion of records in Supabase (including Items & Stock)
+      // Deletion of records in Supabase strictly scoped to the current user (including Items & Stock)
       const uid = authUser.id;
       await Promise.allSettled([
-        supabase.from('transactions').delete().neq('id', '0'),
-        supabase.from('contacts').delete().neq('id', '0'),
-        supabase.from('cashbook_entries').delete().neq('id', '0'),
+        supabase.from('transactions').delete().eq('user_id', uid),
+        supabase.from('contacts').delete().eq('user_id', uid),
+        supabase.from('cashbook_entries').delete().eq('user_id', uid),
         supabase.from('daybook_items').delete().eq('user_id', uid)
       ]);
 
