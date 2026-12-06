@@ -649,6 +649,7 @@ export default function App() {
   const [salesDetailsCustomEnd, setSalesDetailsCustomEnd] = useState(() => new Date().toISOString().slice(0, 10));
   const [salesDetailsPaymentFilter, setSalesDetailsPaymentFilter] = useState<'ALL' | PaymentMethod | 'CANCELLED'>('ALL');
   const [salesDetailsSearch, setSalesDetailsSearch] = useState('');
+  const [showItemsCostProfit, setShowItemsCostProfit] = useState<boolean>(false);
 
   const [dbStatus, setDbStatus] = useState<'checking' | 'connected' | 'needs_tables' | 'error'>('checking');
   const [isSqlModalOpen, setIsSqlModalOpen] = useState(false);
@@ -7618,7 +7619,20 @@ const DEFAULT_RECEIPT_TERMS = `Please present this receipt upon pickup\n• Repa
                 </p>
               </div>
 
-              <div className="flex items-center gap-2.5">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => setShowItemsCostProfit(v => !v)}
+                  title={showItemsCostProfit ? 'Hide Cost & Profit' : 'View Cost & Profit'}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all shadow-xs active:scale-95 ${
+                    showItemsCostProfit
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                      : 'bg-white dark:bg-[#131b2a] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-[#26354d] hover:bg-slate-50 dark:hover:bg-[#1a2538]'
+                  }`}
+                >
+                  {showItemsCostProfit ? <EyeOff size={15} /> : <Eye size={15} />}
+                  <span>{showItemsCostProfit ? 'Hide Cost & Profit' : 'Show Cost & Profit'}</span>
+                </button>
                 <button
                   type="button"
                   onClick={() => handleOpenSellStockModal()}
@@ -15516,8 +15530,20 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
           <div className={`bg-white dark:bg-[#131b2a] rounded-2xl p-3.5 border shadow-xs transition-all ${
             selectedStockItem ? 'border-rose-300 dark:border-rose-600 ring-1 ring-rose-300/50' : 'border-slate-200/80 dark:border-[#1e2a3c]'
           }`}>
-            <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Cost Value</span>
-            <p className="text-base sm:text-lg font-black text-rose-600 dark:text-rose-400 mt-1 tabular-nums">LKR {totalCostVal.toLocaleString()}</p>
+            <div className="flex items-center justify-between gap-1">
+              <span className="text-[10px] font-extrabold text-slate-400 uppercase tracking-wider">Cost Value</span>
+              <button
+                type="button"
+                onClick={() => setShowItemsCostProfit(v => !v)}
+                className="text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 p-0.5 rounded transition-colors"
+                title={showItemsCostProfit ? 'Hide Cost & Profit' : 'View Cost & Profit'}
+              >
+                {showItemsCostProfit ? <EyeOff size={13} /> : <Eye size={13} />}
+              </button>
+            </div>
+            <p className="text-base sm:text-lg font-black text-rose-600 dark:text-rose-400 mt-1 tabular-nums">
+              {showItemsCostProfit ? `LKR ${totalCostVal.toLocaleString()}` : 'LKR ****'}
+            </p>
             <p className="text-[10px] text-slate-400 font-semibold">
               {selectedStockItem ? 'Item stock cost' : 'Total stock cost'}
             </p>
@@ -15627,14 +15653,29 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
               )}
             </div>
             {inCashbook && (
-              <button
-                type="button"
-                onClick={() => handleOpenDaybookItemModal()}
-                className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all shrink-0"
-              >
-                <Plus size={15} />
-                <span>Add Item</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => setShowItemsCostProfit(v => !v)}
+                  title={showItemsCostProfit ? 'Hide Cost & Profit' : 'View Cost & Profit'}
+                  className={`px-3 py-2 rounded-xl text-xs font-bold flex items-center gap-1.5 border transition-all shrink-0 active:scale-95 ${
+                    showItemsCostProfit
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                      : 'bg-slate-50 dark:bg-[#1a2538] text-slate-700 dark:text-slate-200 border-slate-200 dark:border-[#26354d] hover:bg-slate-100'
+                  }`}
+                >
+                  {showItemsCostProfit ? <EyeOff size={14} /> : <Eye size={14} />}
+                  <span className="hidden sm:inline">{showItemsCostProfit ? 'Hide Cost & Profit' : 'Show Cost & Profit'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleOpenDaybookItemModal()}
+                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-sm active:scale-95 transition-all shrink-0"
+                >
+                  <Plus size={15} />
+                  <span>Add Item</span>
+                </button>
+              </>
             )}
           </div>
 
@@ -15758,7 +15799,7 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
 
                       <div className="flex items-center gap-2 flex-wrap text-xs tabular-nums">
                         <span className="bg-rose-50/70 dark:bg-rose-950/30 text-rose-700 dark:text-rose-300 px-2 py-0.5 rounded-lg font-bold border border-rose-200/60 dark:border-rose-800/40">
-                          Cost: LKR {costUnit.toLocaleString()}
+                          Cost: {showItemsCostProfit ? `LKR ${costUnit.toLocaleString()}` : 'LKR ****'}
                         </span>
                         <span className="bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 px-2 py-0.5 rounded-lg font-bold border border-emerald-200/60 dark:border-emerald-800/40">
                           Wholesale: LKR {wholesaleUnit.toLocaleString()}
@@ -15768,9 +15809,13 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                         </span>
                         {(costUnit > 0 && sellUnit > 0) && (
                           <span className={`px-2 py-0.5 rounded-lg font-bold text-[11px] ${
-                            unitProfit >= 0 ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300' : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                            !showItemsCostProfit
+                              ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                              : unitProfit >= 0
+                              ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                              : 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
                           }`}>
-                            Profit: {unitProfit >= 0 ? '+' : ''}LKR {unitProfit.toLocaleString()}/unit
+                            Profit: {showItemsCostProfit ? `${unitProfit >= 0 ? '+' : ''}LKR ${unitProfit.toLocaleString()}/unit` : '****'}
                           </span>
                         )}
                       </div>
@@ -15828,7 +15873,9 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                       </div>
                       <div className="bg-white dark:bg-[#131b2a] rounded-xl p-2.5 border border-rose-100 dark:border-[#26354d]">
                         <span className="text-[9px] font-extrabold text-slate-400 uppercase block">Cost Value</span>
-                        <span className="text-sm font-black text-rose-600 dark:text-rose-400">LKR {itemCostTotal.toLocaleString()}</span>
+                        <span className="text-sm font-black text-rose-600 dark:text-rose-400">
+                          {showItemsCostProfit ? `LKR ${itemCostTotal.toLocaleString()}` : 'LKR ****'}
+                        </span>
                       </div>
                       <div className="bg-white dark:bg-[#131b2a] rounded-xl p-2.5 border border-emerald-100 dark:border-[#26354d]">
                         <span className="text-[9px] font-extrabold text-slate-400 uppercase block">Wholesale Value</span>
@@ -15840,8 +15887,14 @@ CREATE POLICY "Users delete own shop-logos" ON storage.objects FOR DELETE TO aut
                       </div>
                       <div className="col-span-2 sm:col-span-1 bg-white dark:bg-[#131b2a] rounded-xl p-2.5 border border-blue-100 dark:border-[#26354d]">
                         <span className="text-[9px] font-extrabold text-slate-400 uppercase block">Est. Profit</span>
-                        <span className={`text-sm font-black ${itemEstProfit >= 0 ? 'text-blue-600 dark:text-blue-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                          {itemEstProfit >= 0 ? '+' : ''}LKR {itemEstProfit.toLocaleString()}
+                        <span className={`text-sm font-black ${
+                          !showItemsCostProfit
+                            ? 'text-blue-600 dark:text-blue-400'
+                            : itemEstProfit >= 0
+                            ? 'text-blue-600 dark:text-blue-400'
+                            : 'text-rose-600 dark:text-rose-400'
+                        }`}>
+                          {showItemsCostProfit ? `${itemEstProfit >= 0 ? '+' : ''}LKR ${itemEstProfit.toLocaleString()}` : '****'}
                         </span>
                       </div>
                     </div>
